@@ -288,7 +288,18 @@
       <label>API の場所（通常は空欄）</label>
       <input type="text" id="cfgApi" placeholder="例: https://xxxx.vercel.app（同じサイトなら空欄）" autocomplete="off">
     </div>
+    <div class="fg">
+      <label>匿名IDの鍵（必須）</label>
+      <input type="password" id="cfgIdSecret" placeholder="ノートPC の .env の KARTE_ID_SECRET と同じ値" autocomplete="off">
+      <p class="hint">Vault には顧客の実名を置かず、この鍵から決まる ID（K-XXXXXX）で保存します。鍵を変えると ID が全部変わるので、決めたら変えないでください。</p>
+    </div>
     <button class="btn bo bsm" onclick="saveCfg()">設定を保存</button>
+    <div class="fg">
+      <label>種目の既定値（ノートに数字が書かれていないとき）</label>
+      <textarea id="blankEdit" rows="6" style="width:100%;font-size:12px" placeholder="シーテッドロウ = 20kg 8reps 3sets&#10;マウンテンクライマー = 10回3セット&#10;プランク = なし"></textarea>
+      <p class="hint">1行に1種目。「種目名 = 20kg 8reps 3sets」は kg/reps/sets に、それ以外の文（例: 10回3セット）はフリー欄に入ります。「なし」は空欄のまま。ここに無い kg/reps/sets 形式の種目で回数もセット数も書かれていなければ、8reps×3sets を入れます。案として入れてあるので、違っていれば直して保存してください。</p>
+      <button class="btn bo bsm" onclick="saveBlanks()">既定値を保存</button>
+    </div>
     <div class="fg">
       <label>学習した読み癖</label>
       <div id="memView" class="hint">まだありません</div>
@@ -297,7 +308,7 @@
       <label>Vault への保存</label>
       <div id="vaultView" class="hint"></div>
       <button class="btn bo bsm" style="margin-top:6px" onclick="sendAllRecords()">⬆ これまでのカルテを Vault へ送る</button>
-      <p class="hint">保存すると自動で Vault（Karte/カルテ/顧客名/）に残ります。過去の分はここで一括して送れます。</p>
+      <p class="hint">保存すると自動で Vault（Karte/カルテ/顧客ID/）に残ります。名前は匿名IDに置き換えて送ります。過去の分はここで一括して送れます。</p>
     </div>
     <div class="fg">
       <label>データ移行（別のURL・端末へ）</label>
@@ -600,7 +611,7 @@ function init() {
   addSBlock();
   checkReminder();
   initSortables();
-  loadCfg(); renderDrafts(); renderJobs(); renderMemory(); renderVault();
+  loadCfg(); seedBlanks(); renderBlanks(); renderDrafts(); renderJobs(); renderMemory(); renderVault();
   startAutoSync();
   if(cfg.token) syncJobs(false);
 }
@@ -1249,7 +1260,7 @@ function toast(msg){
 // ─── 手書きノート読み込み（OCR）────────────────────────────
 // 写真 → /api/jobs（Vercel）→ ノートPCの ocr-worker が claude -p で読み取り → 結果を下書きとして取り込む
 const CFG_KEY='karte_ocr_cfg';
-let cfg={ token:'', api:'' };
+let cfg={ token:'', api:'', idSecret:'' };
 let ocrJobs=[];
 let ocrWorker=null, ocrRestart=null, ocrSynced=false;   // ocrRestart：ノートPC がまだ受け取っていない再開の依頼
 let AUTO_SYNC_MS=15000, autoTimer=null;   // 読み取り待ち・読み取り中の写真があるあいだ、自動で状態を取りに行く
@@ -1258,10 +1269,81 @@ function loadCfg(){
   try{ cfg=Object.assign(cfg, JSON.parse(localStorage.getItem(CFG_KEY)||'{}')); }catch{}
   document.getElementById('cfgToken').value=cfg.token||'';
   document.getElementById('cfgApi').value=cfg.api||'';
+  document.getElementById('cfgIdSecret').value=cfg.idSecret||'';
+}
+// 種目ごとの空欄の既定値（asset.blank）。null=未設定、{none:true}=空欄のまま、{kg,reps,sets}、{text}
+const BLANK_SEED={ 'シーテッドロウ':{kg:20,reps:8,sets:3}, 'マウンテンクライマー':{text:'10回3セット'}, 'スキャプラプルアップ':{text:'10回3セット'},
+  '懸垂(アシスト)':{text:'10回3セット'}, 'プランク':{none:true}, 'スフィンクス':{none:true} };
+function seedBlanks(){
+  if(store.blankSeeded) return;
+  Object.entries(BLANK_SEED).forEach(([n,b])=>{
+    let a=store.trainAssets.find(x=>x.name===n);
+    if(!a){ a={ name:n, type:b.kg!=null||b.reps!=null?'structured':'free' }; store.trainAssets.push(a); }
+    if(!a.blank) a.blank=b;
+  });
+  store.blankSeeded=true; save();
+}
+function fmtBlank(b){
+  if(!b) return '';
+  if(b.none) return 'なし';
+  if(b.text) return b.text;
+  return [b.kg!=null?b.kg+'kg':'', b.reps!=null?b.reps+'reps':'', b.sets!=null?b.sets+'sets':''].filter(Boolean).join(' ');
+}
+function parseBlank(v){
+  v=v.trim(); if(!v) return null;
+  if(v==='なし') return { none:true };
+  const m=v.match(/^(?:([\d.]+)\s*kg)?\s*(?:(\d+)\s*reps?)?\s*(?:(\d+)\s*sets?)?$/i);
+  if(m && (m[1]||m[2]||m[3])) return { kg:m[1]?Number(m[1]):null, reps:m[2]?Number(m[2]):null, sets:m[3]?Number(m[3]):null };
+  return { text:v };
+}
+function renderBlanks(){
+  const el=document.getElementById('blankEdit'); if(!el) return;
+  el.value=store.trainAssets.filter(a=>a.blank).map(a=>`${a.name} = ${fmtBlank(a.blank)}`).join('\n');
+}
+function saveBlanks(){
+  const lines=document.getElementById('blankEdit').value.split('\n').map(l=>l.trim()).filter(Boolean);
+  const seen=new Set(); const bad=[];
+  lines.forEach(l=>{
+    const i=l.indexOf('='); if(i<0){ bad.push(l); return; }
+    const name=l.slice(0,i).trim(), b=parseBlank(l.slice(i+1));
+    if(!name||!b){ bad.push(l); return; }
+    let a=findByName(store.trainAssets,name)||findByName(store.trainAssets,aliasOf('exercise',name));
+    if(!a){ a={ name, type:b.text||b.none?'free':'structured' }; store.trainAssets.push(a); }
+    a.blank=b; seen.add(a.name);
+  });
+  store.trainAssets.forEach(a=>{ if(a.blank && !seen.has(a.name)) delete a.blank; });
+  save(); refreshADL(); renderBlanks();
+  toast(bad.length?`読めない行がありました：${bad.join(' / ')}`:'既定値を保存しました');
+}
+// 下書きのトレーニング1種目に既定値を当てる。返り値は {sets, text, filled}
+function fillBlank(asset, sets, text){
+  const b=asset&&asset.blank;
+  const empty=!sets.length && (text==null||text==='');
+  if(b && b.none) return { sets, text, filled:false };
+  if(b && b.text){ return empty?{ sets:[], text:b.text, filled:true }:{ sets, text, filled:false }; }
+  if(!sets.length){
+    if(!empty) return { sets, text, filled:false };
+    if(b) return { sets:[{ kg:b.kg??null, reps:b.reps??null, sets:b.sets??null }], text:null, filled:true };
+    if(asset && asset.type==='structured') return { sets:[{ kg:null, reps:8, sets:3 }], text:null, filled:true };
+    return { sets, text, filled:false };
+  }
+  let filled=false;
+  const out=sets.map(s=>{
+    const r=Object.assign({},s);
+    if(b){
+      if(r.kg==null && b.kg!=null){ r.kg=b.kg; filled=true; }
+      if(r.reps==null && b.reps!=null){ r.reps=b.reps; filled=true; }
+      if(r.sets==null && b.sets!=null){ r.sets=b.sets; filled=true; }
+    } else if(r.reps==null && r.sets==null){ r.reps=8; r.sets=3; filled=true; }
+    return r;
+  });
+  return { sets:out, text, filled };
 }
 function saveCfg(){
   cfg.token=document.getElementById('cfgToken').value.trim();
   cfg.api=document.getElementById('cfgApi').value.trim().replace(/\/+$/,'');
+  cfg.idSecret=document.getElementById('cfgIdSecret').value.trim();
+  anonCache=null;
   try{ localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); }catch{}
   toast('設定を保存しました');
   if(cfg.token) syncJobs(false);
@@ -1280,6 +1362,55 @@ async function apiAt(path, method, query, body){
 }
 
 function norm(s){ return String(s||'').normalize('NFKC').replace(/\s+/g,'').toLowerCase(); }
+
+// ─── 顧客の匿名ID（ocr-worker/worker.py の Anonymizer と同じ取り決め。変えるときは両方）───
+// Vault へ送るカルテ・訂正には実名を入れず、匿名IDの鍵（cfg.idSecret）から決まる ID に置き換える。
+//   顧客の名前 → K-XXXXXX、名前の先頭2〜4字（姓など）→ S-XXXXX。鍵と顧客一覧があれば元に戻せる。
+const ID_TOKEN_RE=/[KS]-[A-Z2-7]{5,6}/g;
+const B32='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function b32(bytes){
+  let bits=0, val=0, out='';
+  for(const b of bytes){ val=(val<<8)|b; bits+=8; while(bits>=5){ out+=B32[(val>>>(bits-5))&31]; bits-=5; } val&=(1<<bits)-1; }
+  if(bits>0) out+=B32[(val<<(5-bits))&31];
+  return out;
+}
+function nameKey(s){ return String(s==null?'':s).normalize('NFKC').replace(/\s+/g,''); }
+let anonCache=null;
+async function getAnon(){
+  if(!cfg.idSecret) return null;
+  const names=[...new Set(Object.keys(store.clients).map(nameKey).filter(n=>n && !/^[KS]-[A-Z2-7]{5,6}$/.test(n)))].sort();
+  const sig=cfg.idSecret+'\n'+names.join('\n');
+  if(anonCache && anonCache.sig===sig) return anonCache;
+  const enc=new TextEncoder();
+  const key=await crypto.subtle.importKey('raw', enc.encode(cfg.idSecret), { name:'HMAC', hash:'SHA-256' }, false, ['sign']);
+  const tag=async(t,n)=>b32(new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(t)))).slice(0,n);
+  const fwd=new Map();
+  for(const n of names) fwd.set(n,'K-'+await tag('client:'+n,6));
+  for(const n of names) for(let k=2;k<=Math.min(4,n.length-1);k++){ const p=n.slice(0,k); if(!fwd.has(p)) fwd.set(p,'S-'+await tag('surname:'+p,5)); }
+  const rev=new Map([...fwd].map(([k,v])=>[v,k]));
+  const re=fwd.size?new RegExp([...fwd.keys()].sort((a,b)=>b.length-a.length).map(k=>k.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|'),'g'):null;
+  const walk=f=>function w(x){
+    if(typeof x==='string') return f(x);
+    if(Array.isArray(x)) return x.map(w);
+    if(x && typeof x==='object') return Object.fromEntries(Object.entries(x).map(([k,v])=>[k,w(v)]));
+    return x;
+  };
+  anonCache={ sig,
+    anon: walk(t=>re?t.replace(re,m=>fwd.get(m)):t),
+    deanon: walk(t=>t.replace(ID_TOKEN_RE,m=>rev.has(m)?rev.get(m):m)) };
+  return anonCache;
+}
+// 同じ姓（先頭2字）の登録者。括弧の字で区別しないと取り違える
+function sameSurname(name){
+  const k=nameKey(name).slice(0,2);
+  return Object.keys(store.clients).filter(n=>n!==name && !n.endsWith('さん') && nameKey(n).slice(0,2)===k);
+}
+// 「工藤さん」「工藤」のように括弧の字が無い姓だけの書かれ方で、同じ姓の登録者が複数いるもの
+function isAmbiguousSurname(written){
+  const w=nameKey(written).replace(/さん/g,'');
+  if(!w || /[(（\[［]/.test(w) || w.length>3) return false;
+  return Object.keys(store.clients).filter(n=>!n.endsWith('さん') && nameKey(n).startsWith(w.slice(0,2))).length>1;
+}
 function findByName(list, name, key){
   key=key||(x=>x.name);
   return list.find(x=>key(x)===name) || list.find(x=>norm(key(x))===norm(name));
@@ -1561,6 +1692,10 @@ function applyDraft(d){
   if(!cname) cm.push('顧客名が読み取れませんでした');
   else if(!hit) cm.push(`「${cname}」は未登録の顧客です（新規として登録されます）`);
   if(k.client_confidence==='low') cm.push('顧客名の読み取りに自信がありません');
+  if(!hit && k.client_name && isAmbiguousSurname(k.client_name)){
+    const w=nameKey(k.client_name).replace(/さん/g,'').slice(0,2);
+    cm.push(`同じ姓の顧客が複数います（候補：${Object.keys(store.clients).filter(n=>!n.endsWith('さん') && nameKey(n).startsWith(w)).join('、')}）。括弧の字を確かめて選んでください`);
+  }
   if(cm.length) notes.push(N('client', cm.join('／'), { written:k.client_name||'' }));
   document.getElementById('sessionDate').value=d.date||today();
 
@@ -1577,12 +1712,15 @@ function applyDraft(d){
   curWuRows=w.ids;
   notes.push(...w.warns.map(t=>N('text',t)));
 
-  // トレーニング
+  // トレーニング（空欄は種目ごとの既定値で埋める）
+  const filledNames=[];
   (k.training||[]).forEach(t=>{
     if(!t||!t.name) return;
     const name=uniq(canonTrain(t.name));
     const asset=store.trainAssets.find(a=>a.name===name);
-    const sets=(t.sets||[]).filter(s=>s&&(s.kg!=null||s.reps!=null||s.sets!=null));
+    const fb=fillBlank(asset,(t.sets||[]).filter(s=>s&&(s.kg!=null||s.reps!=null||s.sets!=null)),t.text);
+    const sets=fb.sets; t=Object.assign({},t,{ text:fb.text });
+    if(fb.filled) filledNames.push(name);
     const type=sets.length?'structured':'free';
     if(asset && asset.type!==type) notes.push(N('info', `「${name}」は${asset.type==='structured'?'kg/reps/sets':'フリー'}形式の種目ですが、ノートの書き方に合わせて${type==='structured'?'kg/reps/sets':'フリー'}で入れました`));
     addTBlock(name,type,!asset);
@@ -1599,6 +1737,7 @@ function applyDraft(d){
       document.getElementById('v_'+row.rowId).value=t.text||'';
     }
   });
+  if(filledNames.length) notes.push(N('info', `数字が書かれていない種目に既定値を入れました：${filledNames.join('、')}（設定の「種目の既定値」で変えられます）`));
   const newNames=TRL.filter(r=>!store.trainAssets.find(a=>a.name===r.key)).map(r=>r.key);
   if(newNames.length) notes.push(N('newex', '新しい種目（保存時に登録）：'+newNames.join('、')+'。読み違いなら、正しい種目名に直せます',
     { items:newNames.map(n=>({ name:n, done:false, result:'' })) }));
@@ -1622,11 +1761,15 @@ function canonTrain(n){
 }
 // 学習した対応表（書かれ方 → 正しい表記）。該当が無ければ null
 function aliasOf(kind,written){
+  if(kind==='client' && isAmbiguousSurname(written)) return null;
   const loc=(store.localAliases||[]).find(x=>x.kind===kind && norm(x.written)===norm(written));
   if(loc) return loc.correct;
-  const list=(store.ocrMemory&&store.ocrMemory.memory&&store.ocrMemory.memory.aliases)||[];
+  const view=store.ocrMemory&&(store.ocrMemory.view||memoryView(store.ocrMemory.memory));
+  const list=(view&&view.aliases)||[];
   const a=list.find(x=>x.kind===kind && norm(x.written)===norm(written));
-  return a?a.correct:null;
+  if(!a) return null;
+  // 括弧の無い姓だけの書かれ方は、同じ姓の人が複数いれば1人に決めない（要確認に出す）
+  return /^[KS]-[A-Z2-7]{5,6}$/.test(a.correct)?null:a.correct;
 }
 
 function curDraftObj(){ return store.drafts.find(x=>x.id===curDraftId)||null; }
@@ -1637,7 +1780,8 @@ function noteControl(n,i){
   if(n.type==='client'){
     if(n.done) return ok(n.result);
     return `<div class="fix"><input type="text" id="nt_${i}" list="clientList" placeholder="正しい顧客名" autocomplete="off">
-      <button class="btn bo bsm" onclick="fixClient(${i})">直す</button></div>`;
+      <button class="btn bo bsm" onclick="fixClient(${i})">直す</button></div>`+
+      (n.written?`<label class="hint" style="display:flex;gap:4px;align-items:center;margin-top:2px"><input type="checkbox" id="ntg_${i}" style="width:auto">次回からも「${eh(n.written)}」はこの人と読む（いつも同じ書き方をする人だけ）</label>`:'');
   }
   if(n.type==='preset'){
     if(n.done) return ok(n.result);
@@ -1689,8 +1833,8 @@ function addLocalAlias(kind,written,correct){
 function removeLocalAlias(i){
   store.localAliases.splice(i,1); save(); renderMemory();
 }
-function aliasDiff(kind,written,correct,manual){
-  return Object.assign({ field:'alias', name:kind, ai:written, final:correct }, manual?{ manual:true }:{});
+function aliasDiff(kind,written,correct,manual,general){
+  return Object.assign({ field:'alias', name:kind, ai:written, final:correct }, manual?{ manual:true }:{}, kind==='client'&&general?{ general:true }:{});
 }
 // トレーニングの種目名を変える（行の id はそのまま。保存時に train_renamed として学習へ送られる）
 function renameTrainRow(oldKey,newKey){
@@ -1715,10 +1859,16 @@ function fixClient(i){
   const name=findByName(Object.keys(store.clients),v,x=>x)||v;
   document.getElementById('clientName').value=name;
   applyClient(name);
-  const learned=addLocalAlias('client',n.written,name);
-  if(learned) curExtra.push(aliasDiff('client',n.written,name));
+  let general=!!document.getElementById('ntg_'+i)?.checked;
+  if(general && isAmbiguousSurname(n.written)){
+    general=false;
+    toast('括弧の無い姓は同じ姓の人が複数いるため、この日だけの訂正にしました');
+  }
+  const learned=general && addLocalAlias('client',n.written,name);
+  // 顧客名の訂正は既定でこの日だけ（学習で「いつもこの人」に一般化しない）。チェックしたときだけ対応表に入れる
+  if(n.written && norm(n.written)!==norm(name)) curExtra.push(aliasDiff('client',n.written,name,false,learned));
   n.done=true;
-  n.result=`顧客名を「${name}」にしました`+(learned?`（次回から「${n.written}」は「${name}」と読みます）`:'');
+  n.result=`顧客名を「${name}」にしました`+(learned?`（次回から「${n.written}」は「${name}」と読みます）`:'（この日だけの訂正）');
   renderDraftBar(curDraftObj());
 }
 function fixExercise(i,j){
@@ -1778,8 +1928,10 @@ function fixManual(){
   } else if(kind==='client'){
     const name=findByName(Object.keys(store.clients),c,x=>x)||c;
     if(norm(document.getElementById('clientName').value)===norm(w)){ document.getElementById('clientName').value=name; applyClient(name); }
-    addLocalAlias('client',w,name);
-    curExtra.push(aliasDiff('client',w,name,true));
+    let general=!isAmbiguousSurname(w) && confirm(`次回からも「${w}」と書かれていたら、いつも「${name}」と読みますか？
+（この日だけの読み違いなら「キャンセル」）`);
+    if(general) addLocalAlias('client',w,name);
+    curExtra.push(aliasDiff('client',w,name,true,general));
   } else if(kind==='preset'){
     const p=findByName(store.trainPresets,c);
     if(!p){ toast('そのプリセットは登録されていません'); return; }
@@ -1885,17 +2037,20 @@ function queueFeedback(draftId, before, after, extra){
 let flushing=false;
 async function flushFeedback(){
   if(flushing || !store.pendingFeedback.length || !cfg.token) return;
+  const an=await getAnon();
+  if(!an) return;   // 匿名IDの鍵が無いあいだは送らない（実名を Vault に入れない）
   flushing=true;
   try{
     while(store.pendingFeedback.length){
-      await apiAt('feedback','POST','',store.pendingFeedback[0]);
+      const fb=store.pendingFeedback[0];
+      await apiAt('feedback','POST','',Object.assign(an.anon(fb),{ job_id:fb.job_id }));
       store.pendingFeedback.shift(); save();
     }
   }catch{ /* 通信できないときは端末に残して次回送る */ }
   flushing=false;
 }
 // ─── 完成したカルテを Vault へ ───
-// 保存（カルテを生成）するたびに /api/records へ送り、Vault の Karte/カルテ/<顧客名>/ にファイルとして残す。
+// 保存（カルテを生成）するたびに /api/records へ送り、Vault の Karte/カルテ/<顧客ID>/ にファイルとして残す（実名は送らない）。
 // 通信できないときは端末に溜めて、次に開いたときに送る。
 function queueRecord(rec){
   if(!cfg.token) return;
@@ -1907,10 +2062,13 @@ const RECORD_PACE_MS=800;
 let flushingRec=false;
 async function flushRecords(){
   if(flushingRec || !store.pendingRecords.length || !cfg.token) return 0;
+  const an=await getAnon();
+  if(!an){ renderVault('匿名IDの鍵が未設定のため送っていません（設定・データ移行で入れてください）'); return 0; }
   flushingRec=true; let sent=0;
   try{
     while(store.pendingRecords.length){
-      await apiAt('records','POST','',store.pendingRecords[0]);
+      // 顧客名・ファイル名・本文の実名を ID に置き換えてから送る（Vault の Karte/カルテ/<ID>/<日付>_<ID>.md）
+      await apiAt('records','POST','',an.anon(store.pendingRecords[0]));
       store.pendingRecords.shift(); sent++; save(); renderVault();
       // GitHub は内容を作る操作が短時間に続くと制限をかけるので、まとめて送るときは間隔をあける
       if(store.pendingRecords.length) await new Promise(r=>setTimeout(r,RECORD_PACE_MS));
@@ -1933,16 +2091,31 @@ function renderVault(errMsg){
   renderJobs();
   const el=document.getElementById('vaultView'); if(!el) return;
   const n=store.pendingRecords.length;
-  el.innerHTML=(n?`未送信のカルテ <b>${n}件</b>`:'未送信のカルテはありません')+(errMsg?`　<span class="err">⚠ ${eh(errMsg)}</span>`:'');
+  el.innerHTML=(n?`未送信のカルテ <b>${n}件</b>`:'未送信のカルテはありません')+(errMsg?`　<span class="err">⚠ ${eh(errMsg)}</span>`:'')
+    +(cfg.idSecret?'':'　<span class="err">⚠ 設定で「匿名IDの鍵」を入れるまで、Vault へは送りません</span>');
 }
 
 async function loadMemory(){
-  try{ store.ocrMemory=await apiAt('feedback','GET',''); save(); }catch{}
+  try{
+    const r=await apiAt('feedback','GET','');
+    const an=await getAnon();
+    r.view=memoryView(an?an.deanon(r.memory):r.memory);
+    store.ocrMemory=r; save();
+  }catch{}
   renderMemory();
+}
+// 読み癖（format 1 の aliases/rules、format 2 の clients/exercises/general）を画面で使う形にする
+function memoryView(m){
+  if(!m) return null;
+  if(!m.clients || Array.isArray(m.clients)) return { version:m.version, feedback_count:m.feedback_count, aliases:m.aliases||[], sections:[{ label:'規則', rules:m.rules||[] }] };
+  const c=m.clients||{}, e=m.exercises||{}, g=m.general||{};
+  return { version:m.version, feedback_count:m.feedback_count,
+    aliases:[...(c.aliases||[]).map(a=>({ ...a, kind:'client' })), ...(e.aliases||[]).map(a=>({ ...a, kind:a.kind||'exercise' })), ...(g.words||[]).map(a=>({ ...a, kind:'other' }))],
+    sections:[{ label:'① 顧客', rules:c.rules||[] }, { label:'② 種目・数値', rules:e.rules||[] }, { label:'③ 読みの一般規則', rules:g.rules||[] }] };
 }
 function renderMemory(){
   const el=document.getElementById('memView');
-  const m=store.ocrMemory&&store.ocrMemory.memory;
+  const m=store.ocrMemory&&(store.ocrMemory.view||memoryView(store.ocrMemory.memory));
   const pending=(store.ocrMemory&&store.ocrMemory.pending)||0;
   const unsent=store.pendingFeedback.length;
   const tail=[pending?`学習待ちの訂正 ${pending}件`:'', unsent?`未送信 ${unsent}件`:''].filter(Boolean).join('・');
@@ -1950,7 +2123,7 @@ function renderMemory(){
   if(!m) html=`まだありません${tail?'（'+tail+'）':''}。下書きを直して保存すると、その訂正から学習します。`;
   else html=`<div>v${m.version}・訂正 ${m.feedback_count}件から学習${tail?'（'+tail+'）':''}</div>`+
     ((m.aliases||[]).length?`<div style="margin-top:4px">対応表：${m.aliases.map(a=>`${eh(a.written)}→${eh(a.correct)}`).join('、')}</div>`:'')+
-    ((m.rules||[]).length?`<ul style="margin:4px 0 0 18px">${m.rules.map(r=>`<li>${eh(r)}</li>`).join('')}</ul>`:'');
+    (m.sections||[]).filter(x=>x.rules.length).map(x=>`<div style="margin-top:4px"><b>${eh(x.label)}</b></div><ul style="margin:2px 0 0 18px">${x.rules.map(r=>`<li>${eh(r)}</li>`).join('')}</ul>`).join('');
   const loc=store.localAliases||[];
   if(loc.length) html+=`<div style="margin-top:6px">この端末で指定した対応：${loc.map((a,i)=>`<span class="rtag">${eh(KIND_LABEL[a.kind]||'')} ${eh(a.written)}→${eh(a.correct)}<button onclick="removeLocalAlias(${i})" title="取り消す">✕</button></span>`).join('')}</div>`;
   el.innerHTML=html;

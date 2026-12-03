@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ocr-worker"))
 import worker  # noqa: E402
 
@@ -60,8 +61,9 @@ class NormalizeTest(unittest.TestCase):
         m = worker.merge_memory({"rules": ["a", "b"], "aliases": [{"written": "SQ", "correct": "スクワット", "kind": "exercise"}]},
                                 {"rules": ["a", "b2"], "aliases": [{"written": "RD", "correct": "RDL", "kind": "exercise"},
                                                                    {"written": "x", "correct": "x", "kind": "other"}]})
-        self.assertEqual(m["rules"], ["a", "b2"])
-        self.assertEqual({a["written"] for a in m["aliases"]}, {"SQ", "RD"})
+        self.assertEqual(worker.all_rules(m), ["a", "b2"])
+        self.assertEqual({a["written"] for a in worker.flat_aliases(m)}, {"SQ", "RD"})
+        self.assertEqual(m["format"], 2)
 
     def test_prompt_has_context(self):
         p = worker.build_prompt("/tmp/a.jpg", {
@@ -113,10 +115,15 @@ class VaultTestCase(unittest.TestCase):
         self.set_claude_output({"type": "result", "is_error": False, "structured_output": SAMPLE})
         os.environ["CLAUDE_CMD"] = self.fake_claude_cmd()
         os.environ["INBOX_IDLE_SEC"] = "0"
+        os.environ["KARTE_ID_SECRET"] = "test-secret"
+        self._known = worker.KNOWN_CLIENTS_FILE
+        worker.KNOWN_CLIENTS_FILE = os.path.join(self.tmp, "known-clients.json")
 
     def tearDown(self):
         os.environ.pop("CLAUDE_CMD", None)
         os.environ.pop("INBOX_IDLE_SEC", None)
+        os.environ.pop("KARTE_ID_SECRET", None)
+        worker.KNOWN_CLIENTS_FILE = self._known
 
     # ─── 偽 claude：渡された画像が実在するか確かめ、プロンプトを記録して、決めた結果を返す ───
     def set_claude_output(self, out):
@@ -216,8 +223,9 @@ class NormalizeTest(unittest.TestCase):
         m = worker.merge_memory({"rules": ["a", "b"], "aliases": [{"written": "SQ", "correct": "スクワット", "kind": "exercise"}]},
                                 {"rules": ["a", "b2"], "aliases": [{"written": "RD", "correct": "RDL", "kind": "exercise"},
                                                                    {"written": "x", "correct": "x", "kind": "other"}]})
-        self.assertEqual(m["rules"], ["a", "b2"])
-        self.assertEqual({a["written"] for a in m["aliases"]}, {"SQ", "RD"})
+        self.assertEqual(worker.all_rules(m), ["a", "b2"])
+        self.assertEqual({a["written"] for a in worker.flat_aliases(m)}, {"SQ", "RD"})
+        self.assertEqual(m["format"], 2)
 
     def test_prompt_has_context(self):
         p = worker.build_prompt("/tmp/a.jpg", {
@@ -229,6 +237,57 @@ class NormalizeTest(unittest.TestCase):
         self.assertIn("玉谷（WU-A）", p)
         self.assertIn("WU-A: チェストオープナー → デッドバグ", p)
         self.assertIn("RDL", p)
+
+
+class AnonTest(unittest.TestCase):
+    NAMES = ["山田太郎", "山田花子", "佐藤一"]   # テスト用の架空の名前
+
+    def test_round_trip_and_surnames(self):
+        an = worker.Anonymizer("k", self.NAMES)
+        src = {"client_name": "山田太郎", "notes": ["山田(花)さんの枠", "佐藤さん OK"], "n": 3}
+        out = an.anon(src)
+        self.assertNotIn("山田", json.dumps(out, ensure_ascii=False))
+        self.assertNotIn("佐藤", json.dumps(out, ensure_ascii=False))
+        self.assertRegex(out["client_name"], r"^K-[A-Z2-7]{6}$")
+        self.assertEqual(an.deanon(out), src)
+        self.assertNotEqual(worker.client_id("山田太郎", "k"), worker.client_id("山田太郎", "other"))
+
+    def test_without_secret_nothing_changes(self):
+        an = worker.Anonymizer("", self.NAMES)
+        self.assertFalse(an.enabled)
+        self.assertEqual(an.anon("山田太郎"), "山田太郎")
+
+    def test_same_ids_as_the_phone(self):
+        """スマホ（index.html）と同じ ID になる。違うと Vault のカルテと読み癖が名前に戻らない。"""
+        html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+        js = html[html.index("const ID_TOKEN_RE"):html.index("// 同じ姓（先頭2字）の登録者")]
+        script = ("const cfg={idSecret:'k'}; const store={clients:{}}; for(const n of JSON.parse(process.argv[1])) store.clients[n]={};\n"
+                  + js + "\ngetAnon().then(a=>console.log(JSON.stringify(a.anon(JSON.parse(process.argv[2])))));")
+        sample = ["山田太郎", "山田(花)さん", "佐藤さん", "ｻﾄｳ"]
+        res = subprocess.run(["node", "-e", script, json.dumps(self.NAMES), json.dumps(sample)],
+                             capture_output=True, text=True, encoding="utf-8", check=True)
+        self.assertEqual(json.loads(res.stdout), worker.Anonymizer("k", self.NAMES).anon(sample))
+
+    def test_validate_drops_mixups(self):
+        m = {"format": 2, "clients": {"rules": [], "aliases": [
+            {"written": "山田太郎", "correct": "佐藤一"},          # 登録名→別の登録名
+            {"written": "山田さん", "correct": "山田太郎"},        # 同じ姓が2人いるのに括弧なし
+            {"written": "山田(花)さん", "correct": "山田花子"},    # 残る
+            {"written": "佐籐さん", "correct": "佐藤一"}]},        # 残る
+             "exercises": {"aliases": [], "rules": []},
+             "general": {"words": [{"written": "前鋸筋？", "correct": "胸筋周りの筋肉痛な気がする"},
+                                   {"written": "下たい", "correct": "下腿"}], "rules": []}}
+        out, dropped = worker.validate_memory(m, self.NAMES)
+        self.assertEqual([a["written"] for a in out["clients"]["aliases"]], ["山田(花)さん", "佐籐さん"])
+        self.assertEqual([a["written"] for a in out["general"]["words"]], ["下たい"])
+        self.assertEqual(len(dropped), 3)
+
+    def test_v1_memory_is_split_into_three(self):
+        m = worker.to_v2({"version": 3, "rules": ["client_name は登録名にする", "RDL の重量は kg", "日付は枠の右上"],
+                          "aliases": [{"written": "SQ", "correct": "スクワット", "kind": "exercise"},
+                                      {"written": "風部", "correct": "風邪", "kind": "other"}]})
+        self.assertEqual([len(m[k]["rules"]) for k in ("clients", "exercises", "general")], [1, 1, 1])
+        self.assertEqual(m["general"]["words"], [{"written": "風部", "correct": "風邪"}])
 
 
 class VaultTest(VaultTestCase):
@@ -277,19 +336,23 @@ class VaultTest(VaultTestCase):
                                                    "aliases": [{"written": "SQ", "correct": "スクワット", "kind": "exercise"}]})
         # 2) 学習：写真と差分を見比べて新しい版を作る
         self.set_claude_output({"type": "result", "is_error": False, "structured_output": {
-            "rules": ["既存の規則A", "「口」を「ロ」と読まない"],
-            "aliases": [{"written": "出ロ", "correct": "出口", "kind": "client"}]}})
+            "clients": {"aliases": [{"written": "出ロ", "correct": "出口"}], "rules": ["「口」を「ロ」と読まない"]},
+            "exercises": {"aliases": [], "rules": []}, "general": {"words": [], "rules": ["既存の規則A"]}}})
         self.assertTrue(worker.consolidate(self.sb))
         p = self.prompts()[-1]
         self.assertRegex(p, r"写真: (?:/|[A-Za-z]:\\)\S+\.jpg")   # 写真の絶対パス（Linux / Windows）
         self.assertIn("顧客名: AI「出ロ」→ 正しくは「出口」", p)
-        self.assertIn("既存の rules と aliases は、新しい訂正と矛盾しない限り**すべてそのまま残す**", p)
+        self.assertIn("新しい訂正と矛盾しない限り**すべてそのまま残す**", p)
+        self.assertIn("顧客名の訂正は、その日のその枠だけのもの", p)
         mem = json.loads(self.read("Karte/読み癖/memory.json"))
         self.assertEqual((mem["version"], mem["feedback_count"], mem["last_feedback"]), (2, 4, fb_name))
-        self.assertEqual(len(mem["aliases"]), 2)  # 古い対応表（SQ）も消えていない
+        self.assertEqual(mem["format"], 2)
+        # 顧客名の訂正はその日だけ：学習側が対応表に入れようとしても入らない。古い対応表（SQ）は消えない
+        self.assertEqual(mem["clients"]["aliases"], [])
+        self.assertEqual([a["written"] for a in mem["exercises"]["aliases"]], ["SQ"])
         self.assertEqual(json.loads(self.read("Karte/読み癖/履歴/v0002.json"))["version"], 2)
         md = self.read("Karte/読み癖/読み癖.md").decode()
-        self.assertIn("| 出ロ | 出口 | client |", md)
+        self.assertIn("| SQ | スクワット | exercise |", md)
         self.assertIn("- 「口」を「ロ」と読まない", md)
         self.assertIsNone(self.job())  # 学習が済んだ写真とジョブは消える
         self.assertNotIn(f"jobs/{JOB_ID}.jpg", self.tree("karte-inbox"))
@@ -302,7 +365,7 @@ class VaultTest(VaultTestCase):
         worker.process(self.sb, self.sb.claim_next())
         p = self.prompts()[-1]
         self.assertIn("過去の訂正から学んだこと（最優先で必ず守る）", p)
-        self.assertIn("「出ロ」→「出口」", p)
+        self.assertNotIn("「出ロ」→「出口」", p)
         self.assertIn("「口」を「ロ」と読まない", p)
 
     def test_fresh_feedback_waits_but_is_shown_to_the_reader(self):
@@ -323,11 +386,11 @@ class VaultTest(VaultTestCase):
         # 要約側（LLM）が指定を取りこぼしても、対応表には必ず入る
         self.set_claude_output({"type": "result", "is_error": False, "structured_output": {"rules": ["r"], "aliases": []}})
         self.assertTrue(worker.consolidate(self.sb))
+        mem = json.loads(self.read("Karte/読み癖/memory.json"))
+        self.assertIn({"written": "ワイドSQ", "correct": "ワイドスクワット", "kind": "exercise"}, mem["exercises"]["aliases"])
         p = self.prompts()[-1]
         self.assertIn("【トレーナーの指定】種目名「ワイドSQ」と書かれていたら「ワイドスクワット」と読む", p)
         self.assertIn("【トレーナーの指摘】読み取り：重量が判別しにくい → 80kg が正しい", p)
-        mem = json.loads(self.read("Karte/読み癖/memory.json"))
-        self.assertIn({"written": "ワイドSQ", "correct": "ワイドスクワット", "kind": "exercise"}, mem["aliases"])
 
     def test_learning_rejects_forgetting(self):
         name = f"{ts(datetime.now(timezone.utc) - timedelta(hours=1))}_{JOB_ID}_0.json"

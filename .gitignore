@@ -4,3 +4,4 @@ __pycache__/
 node_modules/
 bfaf_profile/
 bfaf_structure.json
+known-clients.json

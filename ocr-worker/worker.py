@@ -17,8 +17,11 @@ Karte/読み癖/ に新しい版として追記する（上書きしない＝忘
 """
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -26,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,12 +49,14 @@ HEARTBEAT_SEC = 300         # 状態が変わらなくても、この間隔で�
 RESTART_PATH = "worker/restart.json"       # カルテの画面からの「ワーカーを再開して」（api/_store.js と同じ）
 LOGIN_RETRY_SEC = 300       # Claude Code のログインが切れているあいだ、確認し直す間隔
 RESTART_EXIT = 10          # --watchdog：再開の依頼があった（watchdog.ps1 がワーカーを再起動する）
-WORKER_VERSION = "2026-10-22"
+WORKER_VERSION = "2026-12-03"
 STALE_MINUTES = 15
 MAX_ATTEMPTS = 2
 CONSOLIDATE_BATCH = 10      # 1回の学習で見比べる訂正の数
 RECENT_FEEDBACK = 30        # まだ学習に回っていない訂正をプロンプトに直接入れる上限
-MAX_RULES = 80
+MAX_RULES = 80              # 3分割の前（format 1）の規則の上限。読み取りプロンプトに入れる全体の上限にも使う
+SECTION_MAX_RULES = {"clients": 40, "exercises": 40, "general": 40}
+KNOWN_CLIENTS_FILE = os.path.join(HERE, "known-clients.json")   # 実名の顧客一覧（ID を名前に戻すため。Vault には置かない）
 IMPORTED_KEEP_DAYS = 14     # 取り込んだまま訂正の報告が来ない写真を残す日数
 FEEDBACK_KEEP_DAYS = 60     # 学習できないまま残った写真の上限
 
@@ -131,13 +137,22 @@ PROMPT = """あなたはパーソナルジムのトレーナーの手書きノ�
     - 回数や時間などの変更: {{"op":"modify","name":"種目","value":"書かれた内容"}}
   - プリセットの種目を全部書き出さないこと（展開はアプリ側で行う）。
 - トレーニングは書かれた順に training に入れる。
-  - 重量・回数・セット数が読めるものは sets に1行ずつ入れる（例: 40kg×10×3 → {{"kg":40,"reps":10,"sets":3}}。重量が無ければ kg は null）。text は null。
+  - 重量・回数・セット数が読めるものは sets に1行ずつ入れる（例: 40kg×10×3 → {{"kg":40,"reps":10,"sets":3}}）。text は null。
   - 数値で表せないもの（秒数・左右・メモ等）は sets を [] にして text に書かれた内容を入れる。
+  - **書かれていない値は埋めない。** 重量・回数・セット数のうち書かれていないものは null にする。数字が何も書かれていない種目は sets を []、text を null にする。
+    空欄のときの値（自重なら 0kg・8回・3セット など）は、アプリが種目ごとの既定値で補う。空欄であることを uncertain に挙げない。
 - 体調は condition、それ以外の書き込みは notes に入れる。
 
 ## 名前の合わせ方
 - 顧客名・プリセット名・種目名は、下の登録済み一覧に近いものがあればその綴りに合わせる。一覧に無いものは書かれた通りに入れる。
 - 顧客名に自信が無ければ client_confidence を "low" にする。
+- **同じ姓の登録者がいる顧客**（一覧に「※同じ姓」とある人）は、括弧の字で区別する。括弧が無い・括弧の中が読めないときは、
+  推測でどちらかに決めない。client_name には書かれたとおりの姓を入れ、client_confidence を "low" にし、uncertain に候補を書く
+  （例:「括弧が無く、同じ姓の A・B のどちらか分からない」）。下の規則や対応表が括弧なしの姓を1人に決めていても、これを優先する。
+
+## uncertain に入れないもの
+- 対応表・規則・登録済み一覧で解決できたこと（崩し字を登録名や正式名に直せた、など）は uncertain に入れない。
+  uncertain は、トレーナーに確かめてほしいことだけにする。
 
 ## 過去の訂正から学んだこと（最優先で必ず守る）
 このノートを書くトレーナーは、これまでの読み取り結果を実際に訂正している。下の規則と対応表はその訂正から学んだもの。
@@ -523,29 +538,205 @@ def name_time(name):
         return None
 
 
+# ─── 顧客の匿名ID（index.html の anonymizer と同じ取り決め。変えるときは両方）───
+# Vault には顧客の実名を置かない。名前は KARTE_ID_SECRET（スマホとこのPCだけが知る鍵）から決まる ID に置き換える。
+#   顧客の名前      → K-XXXXXX（HMAC-SHA256("client:" + 名前) の base32 先頭6文字）
+#   名前の先頭2〜4字 → S-XXXXX （"surname:" + その字。姓や、姓に括弧の字を足した書かれ方を伏せる）
+# 鍵と名前の一覧があれば元に戻せる（ID → 名前）。対応表をどこかに置く必要はない。
+TOKEN_RE = re.compile(r"[KS]-[A-Z2-7]{5,6}")
+
+
+def name_key(s):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(s or "")))
+
+
+def _tag(secret, text, n):
+    d = hmac.new(secret.encode("utf-8"), text.encode("utf-8"), hashlib.sha256).digest()
+    return base64.b32encode(d).decode("ascii")[:n]
+
+
+def client_id(name, secret):
+    return "K-" + _tag(secret, "client:" + name_key(name), 6)
+
+
+def surname_token(s, secret):
+    return "S-" + _tag(secret, "surname:" + s, 5)
+
+
+class Anonymizer:
+    """実名 ⇄ ID の置き換え。names は登録済みの顧客名（実名）。鍵が無ければ何もしない。"""
+
+    def __init__(self, secret, names):
+        self.secret = secret or ""
+        keys = sorted({name_key(n) for n in names or [] if name_key(n) and not TOKEN_RE.fullmatch(name_key(n))})
+        self.names = keys
+        fwd = {}
+        if self.secret:
+            for n in keys:
+                fwd[n] = client_id(n, self.secret)
+            for n in keys:
+                for size in range(2, min(4, len(n) - 1) + 1):
+                    fwd.setdefault(n[:size], surname_token(n[:size], self.secret))
+        self.fwd = fwd
+        self.rev = {v: k for k, v in fwd.items()}
+        self._re = re.compile("|".join(re.escape(k) for k in sorted(fwd, key=len, reverse=True))) if fwd else None
+
+    @property
+    def enabled(self):
+        return bool(self.secret)
+
+    def anon(self, obj):
+        if isinstance(obj, str):
+            return self._re.sub(lambda m: self.fwd[m.group()], obj) if self._re else obj
+        if isinstance(obj, list):
+            return [self.anon(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: self.anon(v) for k, v in obj.items()}
+        return obj
+
+    def deanon(self, obj):
+        if isinstance(obj, str):
+            return TOKEN_RE.sub(lambda m: self.rev.get(m.group(), m.group()), obj)
+        if isinstance(obj, list):
+            return [self.deanon(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: self.deanon(v) for k, v in obj.items()}
+        return obj
+
+
+def known_clients():
+    try:
+        with open(KNOWN_CLIENTS_FILE, encoding="utf-8") as f:
+            return [n for n in json.load(f) if isinstance(n, str)]
+    except (OSError, ValueError):
+        return []
+
+
+def remember_clients(ctx):
+    """写真と一緒に届いた顧客一覧（実名）をこのPCにだけ覚えておく。学習のときに ID を名前に戻すのに使う。"""
+    names = [c.get("name") for c in (ctx or {}).get("clients") or [] if isinstance(c, dict) and c.get("name")]
+    old = known_clients()
+    merged = sorted(set(old) | {n for n in names if not TOKEN_RE.fullmatch(name_key(n))})
+    if merged != sorted(old):
+        try:
+            with open(KNOWN_CLIENTS_FILE, "w", encoding="utf-8") as f:
+                json.dump(merged, f, ensure_ascii=False, indent=1)
+        except OSError as e:
+            log(f"顧客一覧を保存できませんでした：{e}")
+
+
+def anonymizer(extra_names=()):
+    return Anonymizer(os.environ.get("KARTE_ID_SECRET", ""), list(known_clients()) + list(extra_names))
+
+
+# ─── 読み癖の形（format 2：①顧客 ②種目 ③読みの一般規則 の3分割）───
+#   clients   : aliases [{written, correct}]（書かれ方 → 登録名）、rules（人の見分け方）
+#   exercises : aliases [{written, correct, kind: exercise|preset}]、rules（種目・重量・回数の読み方）
+#   general   : words [{written, correct}]（短い語の崩し字だけ）、rules（ページ・枠・日付・記号の読み方）
+SECTION_LABELS = {"clients": "① 顧客", "exercises": "② 種目・数値", "general": "③ 読みの一般規則"}
+CLIENT_HINTS = ("client_name", "client_confidence", "顧客", "さん", "括弧")
+EXERCISE_HINTS = ("training", "warmup", "kg", "reps", "sets", "種目", "重量", "回数", "セット", "プリセット", "↔")
+
+
+def empty_memory():
+    return {"version": 0, "format": 2, "feedback_count": 0, "last_feedback": "",
+            "clients": {"aliases": [], "rules": []}, "exercises": {"aliases": [], "rules": []},
+            "general": {"words": [], "rules": []}}
+
+
+def classify_rule(rule, client_words=()):
+    if any(h in rule for h in CLIENT_HINTS) or TOKEN_RE.search(rule) or any(w and w in rule for w in client_words):
+        return "clients"
+    if any(h in rule for h in EXERCISE_HINTS):
+        return "exercises"
+    return "general"
+
+
+def to_v2(m):
+    """format 1（aliases と rules の2つだけ）の読み癖を3分割に直す。format 2 はそのまま整える。"""
+    if not m:
+        return empty_memory()
+    out = empty_memory()
+    for k in ("version", "created_at", "feedback_count", "last_feedback"):
+        if k in m:
+            out[k] = m[k]
+    if m.get("format") == 2 or isinstance(m.get("clients"), dict):
+        for sec, keys in (("clients", ("aliases", "rules")), ("exercises", ("aliases", "rules")), ("general", ("words", "rules"))):
+            for key in keys:
+                out[sec][key] = list((m.get(sec) or {}).get(key) or [])
+        return out
+    client_words = set()
+    for a in m.get("aliases") or []:
+        kind = a.get("kind")
+        if kind == "client":
+            out["clients"]["aliases"].append({"written": a["written"], "correct": a["correct"]})
+            client_words |= {a["written"], a["correct"]}
+        elif kind in ("exercise", "preset"):
+            out["exercises"]["aliases"].append({"written": a["written"], "correct": a["correct"], "kind": kind})
+        else:
+            out["general"]["words"].append({"written": a["written"], "correct": a["correct"]})
+    for r in m.get("rules") or []:
+        out[classify_rule(r, client_words)]["rules"].append(r)
+    return out
+
+
+def flat_aliases(m):
+    """3分割の読み癖から、種類付きの対応表を1つの一覧にする（画面・旧形式と同じ形）。"""
+    m = to_v2(m)
+    out = [dict(written=a["written"], correct=a["correct"], kind="client") for a in m["clients"]["aliases"]]
+    out += [dict(written=a["written"], correct=a["correct"], kind=a.get("kind") or "exercise") for a in m["exercises"]["aliases"]]
+    out += [dict(written=a["written"], correct=a["correct"], kind="other") for a in m["general"]["words"]]
+    return out
+
+
+def all_rules(m):
+    m = to_v2(m)
+    return [r for sec in SECTION_LABELS for r in m[sec]["rules"]]
+
+
 def render_memory_md(m):
+    m = to_v2(m)
     lines = [
         "# 手書きノート読み取りの読み癖（自動生成）", "",
         f"> v{m['version']} ／ 訂正 {m.get('feedback_count', 0)}件から学習 ／ 更新 {str(m.get('created_at', ''))[:10]}  ",
         "> トレーナーの手書きノートを読み取る AI が、訂正から学んだ書き癖です。ノートの文章を扱う他の用途",
-        "> （返信文の作成、集計、別の読み取りなど）でも、同じ書き癖として参照できます。手で直さないでください。", "",
-        "## 対応表（書かれ方 → 正しい表記）", "",
+        "> （返信文の作成、集計、別の読み取りなど）でも、同じ書き癖として参照できます。手で直さないでください。  ",
+        "> 顧客の名前は匿名ID（K-…＝顧客、S-…＝姓などの字）です。実名はスマホとノートPCだけが知っています。", "",
     ]
-    aliases = m.get("aliases") or []
-    if aliases:
-        lines += ["| 書かれ方 | 正しい表記 | 種類 |", "|---|---|---|"]
-        lines += [f"| {a['written']} | {a['correct']} | {a.get('kind', '')} |" for a in aliases]
-    else:
-        lines.append("（まだありません）")
-    lines += ["", "## 読み癖の規則", ""]
-    lines += [f"- {r}" for r in m.get("rules") or []] or ["（まだありません）"]
-    return "\n".join(lines) + "\n"
+
+    def table(rows, kind_col=False):
+        if not rows:
+            return ["（まだありません）"]
+        head = ["| 書かれ方 | 正しい表記 |" + (" 種類 |" if kind_col else ""), "|---|---|" + ("---|" if kind_col else "")]
+        return head + [f"| {a['written']} | {a['correct']} |" + (f" {a.get('kind', '')} |" if kind_col else "") for a in rows]
+
+    for sec, label in SECTION_LABELS.items():
+        lines += [f"## {label}", ""]
+        if sec == "clients":
+            lines += ["### 対応表（書かれ方 → 登録名）", ""] + table(m[sec]["aliases"]) + [""]
+        elif sec == "exercises":
+            lines += ["### 対応表（書かれ方 → 正式名）", ""] + table(m[sec]["aliases"], kind_col=True) + [""]
+        else:
+            lines += ["### 語の崩し字", ""] + table(m[sec]["words"]) + [""]
+        lines += ["### 規則", ""] + ([f"- {r}" for r in m[sec]["rules"]] or ["（まだありません）"]) + [""]
+    return "\n".join(lines)
+
+
+def same_surname(names):
+    """名前ごとに、先頭2字（姓）が同じ他の登録者。括弧の字で区別しないと取り違える相手。"""
+    names = [n for n in names if n and not n.endswith("さん")]
+    groups = {}
+    for n in names:
+        groups.setdefault(name_key(n)[:2], []).append(n)
+    return {n: [o for o in groups[name_key(n)[:2]] if o != n] for n in names if len(groups[name_key(n)[:2]]) > 1}
 
 
 def fmt_context(ctx):
     ctx = ctx or {}
+    same = same_surname([c.get("name") for c in ctx.get("clients") or []])
     clients = "\n".join(
         f"- {c.get('name')}" + (f"（{c['wu_preset']}）" if c.get("wu_preset") else "")
+        + (f"　※同じ姓: {'、'.join(same[c.get('name')])}（括弧の字で区別する）" if c.get("name") in same else "")
         for c in ctx.get("clients") or []
     ) or "（なし）"
     presets = "\n".join(
@@ -567,6 +758,10 @@ def fmt_diff(d):
     # トレーナーが黄色の枠で明示した訂正（書き方の対応・文章の指摘）は、AI の推測より確かな情報
     if d.get("field") == "alias":
         kind = KIND_LABELS.get(d.get("name"), "その他")
+        if d.get("name") == "client" and not d.get("general"):
+            return f"【この日だけの顧客名の訂正】「{d.get('ai')}」と読んだ枠は「{d.get('final')}」だった（一般化しない）"
+        if d.get("name") == "client":
+            return f"【トレーナーの指定（今後も）】顧客名「{d.get('ai')}」と書かれていたら「{d.get('final')}」と読む"
         return f"【トレーナーの指定】{kind}「{d.get('ai')}」と書かれていたら「{d.get('final')}」と読む"
     if d.get("field") == "hint":
         return f"【トレーナーの指摘】{d.get('name') or ''} → {d.get('final')}"
@@ -582,15 +777,22 @@ def fmt_diff(d):
 
 def fmt_memory(memory, recent):
     lines = []
-    memory = memory or {}
-    aliases = memory.get("aliases") or []
-    if aliases:
-        lines.append("対応表（書かれ方 → 正しい表記）:")
-        lines += [f"- 「{a.get('written')}」→「{a.get('correct')}」" for a in aliases if a.get("written") and a.get("correct")]
-    rules = (memory.get("rules") or [])[:MAX_RULES]
-    if rules:
-        lines.append("読み癖の規則:")
-        lines += [f"- {r}" for r in rules]
+    m = to_v2(memory)
+    titles = {"clients": "顧客名の対応表（書かれ方 → 登録名）", "exercises": "種目・プリセットの対応表（書かれ方 → 正式名）",
+              "general": "語の崩し字（書かれ方 → 正しい語）"}
+    for sec, label in SECTION_LABELS.items():
+        rows = m[sec]["words" if sec == "general" else "aliases"]
+        rows = [a for a in rows if a.get("written") and a.get("correct")]
+        rules = m[sec]["rules"][:SECTION_MAX_RULES[sec]]
+        if not rows and not rules:
+            continue
+        lines.append(f"### {label}")
+        if rows:
+            lines.append(titles[sec] + ":")
+            lines += [f"- 「{a['written']}」→「{a['correct']}」" for a in rows]
+        if rules:
+            lines.append("規則:")
+            lines += [f"- {r}" for r in rules]
     if recent:
         lines.append("直近の訂正（まだ規則にまとめていないもの。同じ書き方が出たら同じように直す）:")
         for f in recent:
@@ -797,11 +999,15 @@ def process(sb, job):
         image = os.path.join(workdir, "page" + ext)
         with open(image, "wb") as f:
             f.write(sb.job_image(job))
+        ctx = job.get("context") or {}
+        remember_clients(ctx)
+        an = anonymizer(c.get("name") for c in ctx.get("clients") or [] if isinstance(c, dict))
+        memory, recent = load_learning(sb)
+        memory, recent = an.deanon(memory), an.deanon(recent)  # Vault の ID を、プロンプトに入れる前に名前へ戻す
         last = None
         for _ in range(MAX_ATTEMPTS):
             try:
-                result = run_claude(image, job.get("context"), workdir, job.get("taken_at"),
-                                    *load_learning(sb))
+                result = run_claude(image, ctx, workdir, job.get("taken_at"), memory, recent)
                 break
             except (ValueError, json.JSONDecodeError) as e:
                 last = e  # 出力の形が崩れたときだけ再試行する
@@ -822,7 +1028,7 @@ def process(sb, job):
 
 
 def load_learning(sb):
-    """読み取りプロンプトに入れる学習内容（最新版の読み癖＋まだまとめていない直近の訂正）。"""
+    """読み取りプロンプトに入れる学習内容（最新版の読み癖＋まだまとめていない直近の訂正）。Vault のまま（ID のまま）返す。"""
     try:
         memory = sb.latest_memory()
         return memory, sb.recent_feedback(memory, RECENT_FEEDBACK)
@@ -831,49 +1037,67 @@ def load_learning(sb):
         return None, []
 
 
+_ALIAS = {"type": "object", "properties": {"written": {"type": "string"}, "correct": {"type": "string"}},
+          "required": ["written", "correct"]}
+_RULES = {"type": "array", "items": {"type": "string"}}
 MEMORY_SCHEMA = {
     "type": "object",
     "properties": {
-        "rules": {"type": "array", "items": {"type": "string"}},
-        "aliases": {
-            "type": "array",
-            "items": {
+        "clients": {"type": "object", "properties": {"aliases": {"type": "array", "items": _ALIAS}, "rules": _RULES},
+                    "required": ["aliases", "rules"]},
+        "exercises": {"type": "object", "properties": {
+            "aliases": {"type": "array", "items": {
                 "type": "object",
-                "properties": {
-                    "written": {"type": "string"},
-                    "correct": {"type": "string"},
-                    "kind": {"type": "string", "enum": ["client", "exercise", "preset", "other"]},
-                },
-                "required": ["written", "correct", "kind"],
-            },
-        },
+                "properties": {"written": {"type": "string"}, "correct": {"type": "string"},
+                               "kind": {"type": "string", "enum": ["exercise", "preset"]}},
+                "required": ["written", "correct", "kind"]}},
+            "rules": _RULES}, "required": ["aliases", "rules"]},
+        "general": {"type": "object", "properties": {"words": {"type": "array", "items": _ALIAS}, "rules": _RULES},
+                    "required": ["words", "rules"]},
     },
-    "required": ["rules", "aliases"],
+    "required": ["clients", "exercises", "general"],
 }
 
 CONSOLIDATE_PROMPT = """あなたは、パーソナルジムのトレーナーの手書きノートを読み取る AI の「読み癖ノート」を管理する係です。
 読み取り AI が出した下書きを、トレーナーが訂正しました。写真・AI の読み取り・訂正後の内容を見比べて、
-次回から同じ間違いをしないための規則と対応表を更新してください。
+次回から同じ間違いをしないための読み癖ノートを更新してください。
+
+## 読み癖ノートの形（3つに分ける）
+- clients（① 顧客）: aliases は「書かれ方 → 登録名」。rules は人の見分け方（字の形・括弧の字・書く位置）。
+- exercises（② 種目・数値）: aliases は「書かれ方 → 正式名」（kind は exercise か preset）。rules は種目・重量・回数・記号（↔ など）の読み方。
+- general（③ 読みの一般規則）: words は短い語の崩し字だけ（例:「風部」→「風邪」）。rules はページ・枠・日付・体調メモなどの読み方。
 
 ## 手順
 1. 下の各ケースについて、写真（Read ツールで開く）を見て、なぜ読み間違えたかを確かめる。
    字の形の癖（例:「7」と「1」が似ている、「バ」の濁点が薄い）、略記（例:「SQ」＝スクワット）、書く位置の決まりなどを見つける。
-2. 書かれ方と正しい表記が1対1で決まるもの（略記・崩し字・綴り違い）は aliases に入れる。kind は client / exercise / preset / other。
-3. それ以外の傾向は rules に、読み取り AI がそのまま守れる具体的な指示として短い日本語で書く。
+2. 書かれ方と正しい表記が1対1で決まるもの（略記・崩し字・綴り違い）は、該当する区分の対応表に入れる。
+3. それ以外の傾向は、該当する区分の rules に、読み取り AI がそのまま守れる具体的な指示として短い日本語で書く。
    読み取り AI の出力項目は client_name / date / condition / warmup(preset, changes) / training(name, sets[kg, reps, sets], text) / notes / uncertain。規則で項目に触れるときはこの名前を使う。
 4. 単なる内容の追記（AI の読み違いではなく、トレーナーが後から書き足しただけ）は学習しない。
-5. 【トレーナーの指定】（書き方の対応）は必ず aliases に入れる。【トレーナーの指摘】（文章）は、写真と見比べて、次回から守れる一般的な規則に直して rules に入れる。どちらも推測より優先する。
+5. 【トレーナーの指定】（書き方の対応）は必ず対応表に入れる。【トレーナーの指摘】（文章）は、写真と見比べて、次回から守れる一般的な規則に直して rules に入れる。どちらも推測より優先する。
+
+## してはいけないこと（厳守）
+- **顧客名の訂正は、その日のその枠だけのもの。** 「顧客名: AI「X」→ 正しくは「Y」」や【この日だけの顧客名の訂正】から、
+  clients.aliases に「X → Y」を作らない。「X と書かれていたら常に Y」という規則も作らない。
+  代わりに、なぜ見間違えたか（字の形の見分け方）だけを clients.rules に書いてよい。
+  clients.aliases に新しく入れてよいのは【トレーナーの指定（今後も）】だけ。
+- 登録名（下の顧客一覧）を、別の登録名に変える対応表・規則を作らない。登録名どうしで連鎖する対応表（A→B と B→C）も作らない。
+- 同じ姓の登録者がいる場合、括弧の無い姓・括弧の中が読めない姓を、どちらか1人に決める対応表・規則を作らない（その場合は uncertain に出す、と書く）。
+- 文や句の言い換え（例:「このまま」→「まあまあ」、長い文の訂正）は words に入れない。普通の言葉が常に置き換わってしまうため。
+  必要なら「どういう形のときに何と読むか」を rules に書く。
+- 空欄のときの値（自重なら 0kg・8回・3セット など）を規則にしない。既定値はアプリが種目ごとに補う。読み取り AI には「書かれていない値は null」とだけ伝える。
+- 「uncertain に挙げない」は、個別の規則に繰り返し書かない（読み取り AI は、対応表・規則で解決したことを uncertain に入れない決まりになっている）。
 
 ## 忘れないためのルール（厳守）
-- 既存の rules と aliases は、新しい訂正と矛盾しない限り**すべてそのまま残す**。言い換えて短くまとめるのはよいが、意味を落とさない。
+- 既存の rules と対応表は、上の「してはいけないこと」に当たるもの以外、新しい訂正と矛盾しない限り**すべてそのまま残す**。言い換えて短くまとめるのはよいが、意味を落とさない。
 - 新しい訂正と矛盾する古い規則だけ、新しい内容に置き換える。
-- rules は最大 {max_rules} 件。似た規則は1つにまとめる。
+- rules の上限は clients {max_clients} 件・exercises {max_exercises} 件・general {max_general} 件。似た規則は1つにまとめる。例は1〜2個に減らしてよい。
+
+## 登録済みの顧客
+{clients}
 
 ## 既存の読み癖
-rules:
-{rules}
-aliases:
-{aliases}
+{memory}
 
 ## 今回の訂正
 {cases}
@@ -889,42 +1113,150 @@ def fmt_case(i, fb, image):
 
 
 def explicit_aliases(feedback):
-    """黄色の枠でトレーナーが指定した「書かれ方 → 正しい表記」。要約の結果に関係なく、必ず対応表に入れる。"""
+    """黄色の枠でトレーナーが指定した「書かれ方 → 正しい表記」。要約の結果に関係なく、必ず対応表に入れる。
+    顧客名は「次回からも」を選んだもの（general）だけ。その日だけの訂正は対応表に入れない。"""
     out = []
     for fb in feedback:
         for d in fb.get("diffs") or []:
             if d.get("field") == "alias" and _str(d.get("ai")) and _str(d.get("final")):
                 kind = d.get("name") if d.get("name") in KIND_LABELS else "other"
+                if kind == "client" and not d.get("general"):
+                    continue
                 out.append({"written": _str(d["ai"]), "correct": _str(d["final"]), "kind": kind})
     return out
 
 
-def merge_memory(old, new):
-    """取りこぼし防止：対応表は和集合（同じ書かれ方は新しい方を採用）、規則は激減したら採用しない。"""
-    old = old or {}
-    old_rules = old.get("rules") or []
-    rules = [r.strip() for r in new.get("rules") or [] if isinstance(r, str) and r.strip()][:MAX_RULES]
-    if old_rules and len(rules) < max(1, int(len(old_rules) * 0.7)):
-        raise ValueError(f"規則が {len(old_rules)} 件から {len(rules)} 件に減ったため、忘れている可能性があるので採用しません")
-    aliases = {}
-    for a in (old.get("aliases") or []) + (new.get("aliases") or []):
-        if isinstance(a, dict) and _str(a.get("written")) and _str(a.get("correct")) and a["written"] != a["correct"]:
-            kind = a.get("kind") if a.get("kind") in ("client", "exercise", "preset", "other") else "other"
-            aliases[(kind, a["written"].strip())] = {"written": a["written"].strip(), "correct": a["correct"].strip(), "kind": kind}
-    return {"rules": rules, "aliases": list(aliases.values())}
+def _clean_rules(rules, limit):
+    return [r.strip() for r in rules or [] if isinstance(r, str) and r.strip()][:limit]
+
+
+def _alias_key(written):
+    return name_key(written)
+
+
+def merge_memory(old, new, allowed_clients=()):
+    """取りこぼし防止：対応表は和集合（同じ書かれ方は新しい方を採用）、規則は全体で激減したら採用しない。
+    顧客の対応表は、既にあるものと allowed_clients（トレーナーが「次回からも」と指定したもの）だけを入れる。"""
+    old, new = to_v2(old), to_v2(new)
+    out = empty_memory()
+    old_n = len(all_rules(old))
+    for sec in SECTION_LABELS:
+        out[sec]["rules"] = _clean_rules(new[sec]["rules"], SECTION_MAX_RULES[sec])
+    new_n = len(all_rules(out))
+    if old_n and new_n < max(1, int(old_n * 0.7)):
+        raise ValueError(f"規則が {old_n} 件から {new_n} 件に減ったため、忘れている可能性があるので採用しません")
+
+    def union(rows_old, rows_new, kinds=None):
+        merged = {}
+        for a in list(rows_old) + list(rows_new):
+            if not isinstance(a, dict) or not _str(a.get("written")) or not _str(a.get("correct")):
+                continue
+            w, c = a["written"].strip(), a["correct"].strip()
+            if w == c:
+                continue
+            row = {"written": w, "correct": c}
+            if kinds:
+                row["kind"] = a.get("kind") if a.get("kind") in kinds else kinds[0]
+            merged[(row.get("kind"), _alias_key(w))] = row
+        return list(merged.values())
+
+    allowed = {_alias_key(a["written"]): a for a in allowed_clients}
+    old_keys = {_alias_key(a["written"]) for a in old["clients"]["aliases"]}
+    new_clients = [a for a in new["clients"]["aliases"]
+                   if isinstance(a, dict) and _str(a.get("written")) and (_alias_key(a["written"]) in old_keys or _alias_key(a["written"]) in allowed)]
+    out["clients"]["aliases"] = union(old["clients"]["aliases"], new_clients + list(allowed.values()))
+    out["exercises"]["aliases"] = union(old["exercises"]["aliases"], new["exercises"]["aliases"], kinds=("exercise", "preset"))
+    out["general"]["words"] = union(old["general"]["words"], new["general"]["words"])
+    return out
+
+
+def looks_like_sentence(written, correct):
+    """短い語の崩し字ではなく、文や句の言い換えに見えるもの（普通の言葉が常に置き換わってしまう）。
+    正しい表記の補足（「kg（スタート重量の印）」の括弧書き）は長さに数えない。"""
+    w, c = str(written), str(correct)
+    core = re.sub(r"[（(][^）)]*[）)]", "", c)
+    return len(core) >= 10 or len(w) >= 8 or bool(re.search(r"[？?。]|\D\.\d|[（(].*[)）]", w))
+
+
+def bare_surname(written):
+    """「工藤さん」「工藤」のように括弧の字が無い書かれ方なら、その姓の部分。括弧があれば None。"""
+    w = name_key(written).replace("さん", "")
+    return None if re.search(r"[(（\[［]", w) else w
+
+
+def validate_memory(m, registered):
+    """読み癖を保存する前の確認（Tools/karte-lint/check_memory.py と同じ観点）。
+    顧客の取り違えにつながる対応表は取り除き、取り除いた理由の一覧を返す。m は実名に戻した状態で渡す。"""
+    m = to_v2(m)
+    names = {name_key(n) for n in registered if n and not str(n).endswith("さん")}
+    dropped = []
+    rows = m["clients"]["aliases"]
+    written_to = {}
+    for a in rows:
+        w = _alias_key(a["written"])
+        if w in names and w != name_key(a["correct"]):
+            continue   # 登録名→別の登録名は下で取り除くので、連鎖の判定に使わない
+        written_to.setdefault(w, set()).add(name_key(a["correct"]))
+    keep = []
+    for a in rows:
+        w, c = _alias_key(a["written"]), name_key(a["correct"])
+        reason = None
+        if w in names and w != c:
+            reason = "登録名を別の登録名に変える"
+        elif names and c not in names:
+            reason = "正しい表記が登録名ではない"
+        elif c in written_to and c not in written_to[c]:
+            reason = "対応表が連鎖している"
+        elif len(written_to.get(w, ())) > 1:
+            reason = "同じ書かれ方に正解が複数ある"
+        else:
+            s = bare_surname(a["written"])
+            if s and len(s) <= 3 and len([n for n in names if n.startswith(s[:2])]) > 1:
+                reason = "同じ姓が複数いるのに、括弧の無い姓を1人に決めている"
+        if reason:
+            dropped.append(f"顧客「{a['written']}」→「{a['correct']}」：{reason}")
+        else:
+            keep.append(a)
+    m["clients"]["aliases"] = keep
+    words = []
+    for a in m["general"]["words"]:
+        if looks_like_sentence(a["written"], a["correct"]):
+            dropped.append(f"語「{a['written']}」→「{a['correct']}」：文や句の言い換え（普通の言葉が常に置き換わる）")
+        else:
+            words.append(a)
+    m["general"]["words"] = words
+    return m, dropped
+
+
+def fmt_memory_for_learning(m):
+    m = to_v2(m)
+    out = []
+    for sec, label in SECTION_LABELS.items():
+        out.append(f"### {sec}（{label}）")
+        rows = m[sec]["words" if sec == "general" else "aliases"]
+        out.append(("words:" if sec == "general" else "aliases:"))
+        out += [f"- 「{a['written']}」→「{a['correct']}」" + (f"({a.get('kind')})" if sec == "exercises" else "") for a in rows] or ["（なし）"]
+        out.append("rules:")
+        out += [f"- {r}" for r in m[sec]["rules"]] or ["（なし）"]
+    return "\n".join(out)
 
 
 def consolidate(sb):
-    """まだ学習に回っていない訂正を写真と見比べ、読み癖ノートの新しい版を作る。"""
-    old = sb.latest_memory() or {"version": 0, "rules": [], "aliases": [], "feedback_count": 0}
-    pending = sb.pending_feedback(old, CONSOLIDATE_BATCH)
+    """まだ学習に回っていない訂正を写真と見比べ、読み癖ノートの新しい版を作る。
+    Vault の読み癖と訂正ログは ID のまま。ここで名前に戻して学習し、保存する前に ID に戻す。"""
+    stored = sb.latest_memory() or empty_memory()
+    pending = sb.pending_feedback(stored, CONSOLIDATE_BATCH)
     if not pending:
         return False
+    an = anonymizer()
+    old = an.deanon(to_v2(stored))
+    pending_real = an.deanon(pending)
+    registered = an.names or known_clients()
     jobs = {j["id"]: j for j in sb.list_jobs()}
     workdir = tempfile.mkdtemp(prefix="karte-learn-")
     try:
         cases = []
-        for i, fb in enumerate(pending, 1):
+        for i, fb in enumerate(pending_real, 1):
             job, image = jobs.get(fb.get("job_id")), None
             if job and job.get("image_path"):
                 try:
@@ -934,32 +1266,48 @@ def consolidate(sb):
                 except (urllib.error.URLError, RuntimeError):
                     image = None
             cases.append(fmt_case(i, fb, image))
+        same = same_surname(registered)
         prompt = CONSOLIDATE_PROMPT.format(
-            max_rules=MAX_RULES,
-            rules="\n".join(f"- {r}" for r in old.get("rules") or []) or "（なし）",
-            aliases="\n".join(f"- 「{a['written']}」→「{a['correct']}」({a.get('kind')})" for a in old.get("aliases") or []) or "（なし）",
+            max_clients=SECTION_MAX_RULES["clients"], max_exercises=SECTION_MAX_RULES["exercises"],
+            max_general=SECTION_MAX_RULES["general"],
+            clients="\n".join(f"- {n}" + (f"（同じ姓: {'、'.join(same[n])}）" if n in same else "") for n in registered) or "（不明）",
+            memory=fmt_memory_for_learning(old),
             cases="\n\n".join(cases),
         )
         log(f"学習開始：訂正 {len(pending)} 件")
         new = call_claude(prompt, MEMORY_SCHEMA, workdir)
         if isinstance(new, str):
             new = extract_json(new)
-        merged = merge_memory(old, new)
-        merged = merge_memory(merged, {"rules": merged["rules"], "aliases": explicit_aliases(pending)})
+        allowed = [a for a in explicit_aliases(pending_real) if a["kind"] == "client"]
+        merged = merge_memory(old, new, allowed_clients=allowed)
+        others = [a for a in explicit_aliases(pending_real) if a["kind"] != "client"]
+        ex = {(a.get("kind"), _alias_key(a["written"])): a for a in merged["exercises"]["aliases"]}
+        for a in others:
+            if a["kind"] in ("exercise", "preset"):
+                ex[(a["kind"], _alias_key(a["written"]))] = {"written": a["written"], "correct": a["correct"], "kind": a["kind"]}
+        merged["exercises"]["aliases"] = list(ex.values())
+        merged["general"]["words"] = merged["general"]["words"] + [
+            {"written": a["written"], "correct": a["correct"]} for a in others if a["kind"] == "other"
+            and not any(_alias_key(w["written"]) == _alias_key(a["written"]) for w in merged["general"]["words"])]
+        merged, dropped = validate_memory(merged, registered)
+        for d in dropped:
+            log(f"学習の確認で取り除きました：{d}")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    version = (old.get("version") or 0) + 1
+    version = (stored.get("version") or 0) + 1
     upto = pending[-1]["_name"]
-    sb.save_memory({
-        "version": version, "created_at": now_iso(), "rules": merged["rules"], "aliases": merged["aliases"],
-        "feedback_count": (old.get("feedback_count") or 0) + len(pending), "last_feedback": upto,
-    })
+    saved = dict(an.anon(merged), version=version, format=2, created_at=now_iso(),
+                 feedback_count=(stored.get("feedback_count") or 0) + len(pending), last_feedback=upto)
+    if an.enabled and an.names and any(n in json.dumps(saved, ensure_ascii=False) for n in an.names):
+        raise ValueError("読み癖に顧客の実名が残っているため保存しません（KARTE_ID_SECRET と顧客一覧を確認してください）")
+    sb.save_memory(saved)
     # 学習に使い終わった写真を消す（その写真の訂正がすべて学習済みのものだけ）
     left = sb.feedback_names(upto)
     for job in jobs.values():
         if job.get("status") == "feedback" and not any(job["id"] in n for n in left):
             sb.delete_job(job)
-    log(f"学習完了：読み癖 v{version}（規則 {len(merged['rules'])} 件・対応表 {len(merged['aliases'])} 件）")
+    n_rules, n_alias = len(all_rules(saved)), len(flat_aliases(saved))
+    log(f"学習完了：読み癖 v{version}（規則 {n_rules} 件・対応表 {n_alias} 件" + (f"・取り除いた対応 {len(dropped)} 件" if dropped else "") + "）")
     return True
 
 
@@ -993,6 +1341,8 @@ def check_env():
         sys.exit("ANTHROPIC_API_KEY が設定されています。API 課金になるため起動しません。環境変数から削除してください。")
     if not os.environ.get("GITHUB_TOKEN"):
         sys.exit("GITHUB_TOKEN が .env にありません（.env.example を参照）")
+    if not os.environ.get("KARTE_ID_SECRET"):
+        sys.exit("KARTE_ID_SECRET が .env にありません。Vault の顧客名は匿名IDなので、この鍵が無いと名前に戻せません（スマホの設定と同じ値）")
     sb = make_store()
     if sb.inbox == sb.vault:
         sys.exit("INBOX_BRANCH が Vault のブランチと同じです。使い捨てブランチ（例: karte-inbox）を指定してください。")
@@ -1019,6 +1369,13 @@ def self_check():
     cmd = shutil.which(claude_cmd())
     line(bool(cmd), f"Claude Code: {cmd}" if cmd else
          "claude が見つかりません。Claude Code をインストールしてください（見つかる場所に PATH を通す）")
+
+    secret = os.environ.get("KARTE_ID_SECRET")
+    line(bool(secret), "KARTE_ID_SECRET（顧客の匿名IDの鍵）があります" if secret else
+         "KARTE_ID_SECRET が .env にありません。スマホの「設定・データ移行」に入れた鍵と同じ値を入れてください")
+    n_known = len(known_clients())
+    line(True, f"このPCが知っている顧客 {n_known} 人（写真が届くたびに更新）" if n_known else
+         "このPCが知っている顧客はまだいません（最初の写真が届くと覚えます）")
 
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
