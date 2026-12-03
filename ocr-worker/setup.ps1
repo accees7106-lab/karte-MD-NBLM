@@ -12,7 +12,8 @@
 #   4. creates .env and stores GITHUB_TOKEN (input is hidden; the file is readable only by you)
 #   5. runs "python worker.py --check": token, Vault access, and a real "claude -p" call
 #   6. runs "python worker.py --once" (processes photos that are already waiting, if any)
-#   7. offers to register the logon task "KarteOcrWorker" (keeps the worker running)
+#   7. offers to register the logon task "KarteOcrWorker" (keeps the worker running) and the
+#      5-minute watchdog "KarteOcrWatchdog" (restarts it if it stops, and handles the restart button on the karte page)
 #
 # Options: -SkipSmokeTest (skip step 6)   -SkipTask (skip step 7)
 param(
@@ -181,10 +182,10 @@ if ($SkipSmokeTest) {
 Show-Step '7/7 Keep the worker running'
 if ($SkipTask) {
     Show-Note 'Skipped (-SkipTask). Start it by hand with: python worker.py'
-} elseif (Ask-YesNo 'Register the logon task KarteOcrWorker so the worker starts when you log in?' $true) {
+} elseif (Ask-YesNo 'Register the tasks KarteOcrWorker (starts at logon) and KarteOcrWatchdog (checks every 5 minutes)?' $true) {
     try {
         & (Join-Path $here 'register_task.ps1')
-        Show-Ok 'Task registered and started (log: ocr-worker.log in this folder).'
+        Show-Ok 'Tasks registered and the worker started (log: ocr-worker.log in this folder).'
     } catch {
         Show-Ng ('Could not register the task: ' + $_.Exception.Message)
         Show-Note 'You can still run the worker by hand: python worker.py'

@@ -12,7 +12,7 @@ $taskName = 'KarteOcrWorker'
 
 function Get-WorkerProcesses {
     Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like '*worker.py*' }
+        Where-Object { ($_.CommandLine -like '*worker.py*') -and ($_.CommandLine -notlike '*--watchdog*') }
 }
 
 function Show-Status {
@@ -23,6 +23,13 @@ function Show-Status {
         Write-Host ('State: ' + $task.State + '   Last run: ' + $info.LastRunTime + '   Last result: ' + $info.LastTaskResult)
     } else {
         Write-Host 'Task KarteOcrWorker is not registered (run setup.ps1).' -ForegroundColor Yellow
+    }
+    $wd = Get-ScheduledTask -TaskName 'KarteOcrWatchdog' -ErrorAction SilentlyContinue
+    if ($wd) {
+        $wdInfo = Get-ScheduledTaskInfo -TaskName 'KarteOcrWatchdog' -ErrorAction SilentlyContinue
+        Write-Host ('Watchdog (every 5 min): ' + $wd.State + '   Last run: ' + $wdInfo.LastRunTime)
+    } else {
+        Write-Host 'Watchdog task KarteOcrWatchdog is not registered: the restart button on the karte page will not work (run register_task.ps1).' -ForegroundColor Yellow
     }
 
     Write-Host ''

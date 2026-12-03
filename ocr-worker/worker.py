@@ -11,6 +11,7 @@ Karte/読み癖/ に新しい版として追記する（上書きしない＝忘
   python worker.py          常駐（POLL_SEC 秒ごとに確認）
   python worker.py --once   溜まっている分だけ処理して終了
   python worker.py --check  環境の確認だけ（トークン・Vault への接続・Claude Code のログイン）。setup.ps1 から呼ばれる
+  python worker.py --watchdog  カルテの画面から再開の依頼があれば受け取って終了コード 10。watchdog.ps1 から5分ごとに呼ばれる
 
 設定は同じフォルダの .env（.env.example 参照）。依存は標準ライブラリのみ。
 """
@@ -41,7 +42,10 @@ LEARN_CHECK_SEC = 120       # 学習待ちを確認する間隔
 INBOX_IDLE_SEC = 600        # inbox ブランチを作り直すまでの無操作時間
 HEARTBEAT_PATH = "worker/heartbeat.json"   # inbox ブランチに置く「ノートPC の今の状態」（カルテの画面に出す）
 HEARTBEAT_SEC = 300         # 状態が変わらなくても、この間隔で「生きている」と書く
-WORKER_VERSION = "2026-10-10"
+RESTART_PATH = "worker/restart.json"       # カルテの画面からの「ワーカーを再開して」（api/_store.js と同じ）
+LOGIN_RETRY_SEC = 300       # Claude Code のログインが切れているあいだ、確認し直す間隔
+RESTART_EXIT = 10          # --watchdog：再開の依頼があった（watchdog.ps1 がワーカーを再起動する）
+WORKER_VERSION = "2026-10-22"
 STALE_MINUTES = 15
 MAX_ATTEMPTS = 2
 CONSOLIDATE_BATCH = 10      # 1回の学習で見比べる訂正の数
@@ -207,6 +211,7 @@ class GitHubStore:
         self.vault, self.inbox = vault, inbox            # (repo, branch)
         self._jobs_cache = {}                            # ファイルの sha → 読み込んだジョブ
         self._fb_cache = {}                              # 訂正ログのファイル名 → 中身（書き換わらない）
+        self.started_at = now_iso()                      # 状態報告に入れる（画面で「○分前に起動」と出す）
 
     # ─── 低レベル ───
     def call(self, method, path, body=None, raw=False):
@@ -385,6 +390,7 @@ class GitHubStore:
             hb["since"] = now_iso()
         body = {
             "host": socket.gethostname(), "version": WORKER_VERSION, "state": state, "since": hb["since"],
+            "started_at": self.started_at,
             "updated_at": now_iso(), "interval_sec": HEARTBEAT_SEC,
             "last_error": hb["last_error"], "last_error_at": hb["last_error_at"],
         }
@@ -396,6 +402,18 @@ class GitHubStore:
             return True
         except (urllib.error.URLError, RuntimeError):
             return False  # inbox ブランチがまだ無い（写真が一度も送られていない）ときなど
+
+    def take_restart_request(self):
+        """カルテの画面からの再開の依頼を受け取って消す。依頼の中身（壊れていれば {}）/ 無ければ None。"""
+        f = self.get_file(self.inbox, RESTART_PATH)
+        if not f:
+            return None
+        try:
+            req = json.loads(f[1].decode("utf-8")) if f[1] else {}
+        except ValueError:
+            req = {}  # 壊れた依頼でも消す（残ると5分ごとに再起動し続ける）
+        self.delete(self.inbox, RESTART_PATH, "karte-inbox: worker restart accepted")
+        return req if isinstance(req, dict) else {}
 
     def last_jobs_commit_time(self):
         """inbox ブランチで jobs/ を最後に変えたコミットの時刻（無ければ None）。"""
@@ -684,14 +702,43 @@ def call_claude(prompt, schema, workdir):
     # プロンプトは標準入力で渡す（Windows のコマンドライン長・引用符の問題を避ける）
     proc = run_with_timeout(cmd, prompt, workdir, int(os.environ.get("CLAUDE_TIMEOUT_SEC", "300")))
     if proc.returncode != 0:
-        msg = (proc.stderr or proc.stdout or "").strip()[-400:]
-        if "Not logged in" in msg or "login" in msg.lower():
-            raise NotLoggedIn("Claude Code にログインしていません（claude を起動して /login してください）")
-        raise RuntimeError(f"claude が失敗しました: {msg}")
+        result = _result_text(proc.stdout)
+        msg = (proc.stderr or "").strip()[-400:] + " " + (result or (proc.stdout or "").strip()[-400:])
+        if is_auth_error(msg):
+            raise NotLoggedIn(login_message(result or msg))
+        raise RuntimeError(f"claude が失敗しました: {(result or msg).strip()[:400]}")
     out = json.loads(proc.stdout)
     if out.get("is_error"):
+        if is_auth_error(str(out.get("result"))):
+            raise NotLoggedIn(login_message(str(out.get("result"))))
         raise RuntimeError(f"claude がエラーを返しました: {str(out.get('result'))[:400]}")
     return out.get("structured_output") or out.get("result") or ""
+
+
+# ログインが切れた・認証できないときの claude の言い方（写真の問題ではないので、ジョブをエラーにしない）
+AUTH_ERROR_MARKERS = ("not logged in", "/login", "failed to authenticate", "oauth", "authentication_error",
+                      "invalid api key", "invalid bearer token", "token has expired")
+
+
+def is_auth_error(text):
+    t = str(text or "").lower()
+    return any(m in t for m in AUTH_ERROR_MARKERS)
+
+
+def login_message(detail):
+    how = ("CLAUDE_CODE_OAUTH_TOKEN が期限切れか無効です。claude setup-token で作り直して .env に入れてください"
+           if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") else
+           "ノートPC で claude を起動して /login してください（再発防止は README の「ログイン切れを防ぐ」）")
+    return f"Claude Code のログインが切れています。{how}（{str(detail).strip()[:160]}）"
+
+
+def _result_text(stdout):
+    """--output-format json の出力から result だけを取り出す（取れなければ None）。"""
+    try:
+        out = json.loads(stdout or "")
+        return str(out.get("result")) if isinstance(out, dict) and out.get("result") else None
+    except ValueError:
+        return None
 
 
 class Completed:
@@ -1019,18 +1066,40 @@ def self_check():
     return ok
 
 
+def watchdog_check():
+    """watchdog.ps1 から5分ごとに呼ばれる。カルテの画面から再開の依頼があれば、依頼を消して RESTART_EXIT を返す
+    （再起動は watchdog.ps1 が行う）。依頼が無い・確認できない（ネットが切れているなど）ときは 0。claude は呼ばない。"""
+    if not os.environ.get("GITHUB_TOKEN"):
+        return 0
+    sb = make_store()
+    if sb.inbox == sb.vault:
+        return 0
+    try:
+        req = sb.take_restart_request()
+    except (urllib.error.URLError, RuntimeError, OSError):
+        return 0  # 次の巡回でもう一度見る
+    if req is None:
+        return 0
+    log(f"カルテの画面から再開の依頼がありました（{req.get('requested_at') or '時刻不明'}）。ワーカーを再起動します")
+    return RESTART_EXIT
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true", help="溜まっている分だけ処理して終了")
     ap.add_argument("--check", action="store_true", help="環境の確認だけ行って終了")
+    ap.add_argument("--watchdog", action="store_true", help="再開の依頼を確認して終了（依頼があれば終了コード 10）")
     args = ap.parse_args()
     load_env()
     if args.check:
         sys.exit(0 if self_check() else 1)
+    if args.watchdog:
+        sys.exit(watchdog_check())
     check_env()
     sb = make_store()
     poll = int(os.environ.get("POLL_SEC", "30"))
     learn_retry_at = learn_check_at = 0
+    login_lost = False
     log("ocr-worker 起動" + ("（--once）" if args.once else f"（{poll}秒ごとに確認）"))
     sb.heartbeat("idle", force=True)
     while True:
@@ -1044,6 +1113,9 @@ def main():
                     break
                 process(sb, job)
                 worked = True
+                if login_lost:
+                    log("Claude Code のログインが戻りました。読み取りを再開します")
+                    login_lost = False
             # 読み取り待ちが無いときに学習する（読み取りを優先）。失敗したら30分は再挑戦しない
             if worked or args.once or time.time() >= learn_check_at:
                 learn_check_at = time.time() + LEARN_CHECK_SEC
@@ -1055,6 +1127,8 @@ def main():
                         sb.heartbeat("learning")
                         if not consolidate(sb):
                             break
+                    except NotLoggedIn:
+                        raise
                     except (ValueError, RuntimeError, json.JSONDecodeError) as e:
                         log(f"学習に失敗しました（訂正は残っているので30分後にやり直します）：{e}")
                         sb.heartbeat("idle", error=f"学習に失敗：{e}")
@@ -1064,8 +1138,17 @@ def main():
                         sb.heartbeat("idle")
                 cleanup(sb)
         except NotLoggedIn as e:
-            sb.heartbeat("stopped", error=str(e))
-            sys.exit(str(e))
+            # 写真はエラーにせず待たせたまま、ログインが戻るのを待つ（終了して再起動を繰り返すと、写真を取っては戻すだけになる）
+            if args.once:
+                sb.heartbeat("login_required", error=str(e))
+                sys.exit(str(e))
+            if not login_lost:
+                log(f"{e}。{LOGIN_RETRY_SEC // 60}分ごとに確認します")
+            login_lost = True
+            sb.heartbeat("login_required", error=str(e))
+            time.sleep(LOGIN_RETRY_SEC)
+            load_env()  # .env の CLAUDE_CODE_OAUTH_TOKEN を入れ直していれば、再起動しなくても使う
+            continue
         except urllib.error.URLError as e:
             log(f"GitHub に接続できません：{e}")
         except RuntimeError as e:  # GitHub の一時的なエラーや書き込みの競合：次の巡回でやり直す

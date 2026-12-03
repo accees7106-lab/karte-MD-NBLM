@@ -111,7 +111,7 @@ class VaultTestCase(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.prompt_log = os.path.join(self.tmp, "prompts.txt")
         self.set_claude_output({"type": "result", "is_error": False, "structured_output": SAMPLE})
-        os.environ["CLAUDE_CMD"] = os.path.join(self.tmp, "claude")
+        os.environ["CLAUDE_CMD"] = self.fake_claude_cmd()
         os.environ["INBOX_IDLE_SEC"] = "0"
 
     def tearDown(self):
@@ -124,14 +124,26 @@ class VaultTestCase(unittest.TestCase):
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False)
         fakecmd = os.path.join(self.tmp, "claude")
-        with open(fakecmd, "w") as f:
-            f.write("#!/usr/bin/env python3\nimport sys,re,os\np=sys.stdin.read()\n"
+        with open(fakecmd, "w", encoding="utf-8") as f:
+            # ワーカーは UTF-8 で読み書きする。Windows の既定（cp932）に合わせないよう、標準入出力を UTF-8 にする
+            f.write("#!/usr/bin/env python3\nimport sys,re,os\n"
+                    "sys.stdin.reconfigure(encoding='utf-8');sys.stdout.reconfigure(encoding='utf-8')\np=sys.stdin.read()\n"
                     f"open({self.prompt_log!r},'a',encoding='utf-8').write(p+'\\n=====\\n')\n"
-                    "for m in re.findall(r'(?:画像ファイル|写真:) (/\\S+?\\.jpg)',p):\n"
+                    "for m in re.findall(r'(?:画像ファイル|写真:) ((?:/|[A-Za-z]:\\\\)\\S+?\\.jpg)',p):\n"
                     "    assert os.path.exists(m), 'image missing '+m\n"
                     "assert '--json-schema' in sys.argv and 'Read' in sys.argv\n"
                     f"print(open({out_path!r}, encoding='utf-8').read())\n")
         os.chmod(fakecmd, 0o755)
+
+    def fake_claude_cmd(self):
+        """偽 claude を起動するコマンド。Windows はスクリプトを直接実行できないので .cmd で python に渡す。"""
+        script = os.path.join(self.tmp, "claude")
+        if os.name != "nt":
+            return script
+        cmd = os.path.join(self.tmp, "claude.cmd")
+        with open(cmd, "w", encoding="utf-8") as f:
+            f.write(f'@"{sys.executable}" "{script}" %*\n')
+        return cmd
 
     def prompts(self):
         with open(self.prompt_log, encoding="utf-8") as f:
@@ -269,7 +281,7 @@ class VaultTest(VaultTestCase):
             "aliases": [{"written": "出ロ", "correct": "出口", "kind": "client"}]}})
         self.assertTrue(worker.consolidate(self.sb))
         p = self.prompts()[-1]
-        self.assertIn("写真: /", p)
+        self.assertRegex(p, r"写真: (?:/|[A-Za-z]:\\)\S+\.jpg")   # 写真の絶対パス（Linux / Windows）
         self.assertIn("顧客名: AI「出ロ」→ 正しくは「出口」", p)
         self.assertIn("既存の rules と aliases は、新しい訂正と矛盾しない限り**すべてそのまま残す**", p)
         mem = json.loads(self.read("Karte/読み癖/memory.json"))
@@ -413,7 +425,11 @@ class VaultTest(VaultTestCase):
         self.set_claude_output({"type": "result", "is_error": True, "result": "Not logged in"})
         ok, out = self.run_check()
         self.assertFalse(ok)
-        self.assertIn("[NG] claude -p の呼び出しに失敗", out)
+        self.assertIn("[NG] Claude Code のログインが切れています", out)
+        self.set_claude_output({"type": "result", "is_error": True, "result": "Prompt is too long"})
+        ok, out = self.run_check()
+        self.assertFalse(ok)
+        self.assertIn("[NG] claude -p の呼び出しに失敗", out)          # ログイン以外の失敗はそのまま出す
 
     def test_dotenv_wins_over_a_stray_environment_variable(self):
         path = os.path.join(self.tmp, ".env")
@@ -469,6 +485,57 @@ class VaultTest(VaultTestCase):
         self.assertEqual(self.tree("karte-inbox"), ["README.md"])
         self.assertFalse(self.sb.reset_inbox_if_idle())             # 片付けるものが無ければ何もしない
 
+    # ─── カルテの画面からの再開（watchdog.ps1 が --watchdog で確認する）───
+    def test_restart_request_is_taken_once(self):
+        self.assertIsNone(self.sb.take_restart_request())          # inbox ブランチがまだ無い
+        self.create_inbox()
+        self.assertIsNone(self.sb.take_restart_request())
+        self.sb.write(self.sb.inbox, worker.RESTART_PATH, b'{"requested_at": "2026-10-22T03:00:00Z"}', "seed")
+        self.assertEqual(self.sb.take_restart_request(), {"requested_at": "2026-10-22T03:00:00Z"})
+        self.assertNotIn(worker.RESTART_PATH, self.tree("karte-inbox"))
+        self.assertIsNone(self.sb.take_restart_request())          # 受け取ったら消える（再起動を繰り返さない）
+        self.sb.write(self.sb.inbox, worker.RESTART_PATH, b"not json", "seed")
+        self.assertEqual(self.sb.take_restart_request(), {})       # 壊れた依頼も受け取って消す
+        self.assertNotIn(worker.RESTART_PATH, self.tree("karte-inbox"))
+
+    def test_watchdog_check_exit_code(self):
+        env = dict(os.environ)
+        try:
+            os.environ.update(GITHUB_TOKEN="tok", GITHUB_REPO=REPO, GITHUB_API_URL=f"http://127.0.0.1:{FAKE['port']}",
+                              KARTE_RETRY_SEC="0")
+            for k in ("VAULT_BRANCH", "INBOX_REPO", "INBOX_BRANCH"):
+                os.environ.pop(k, None)
+            self.assertEqual(worker.watchdog_check(), 0)
+            self.create_inbox()
+            self.sb.write(self.sb.inbox, worker.RESTART_PATH, b'{"requested_at": "2026-10-22T03:00:00Z"}', "seed")
+            self.assertEqual(worker.watchdog_check(), worker.RESTART_EXIT)
+            self.assertEqual(worker.watchdog_check(), 0)
+            os.environ["GITHUB_API_URL"] = "http://127.0.0.1:1"          # つながらない → 再起動しない
+            self.assertEqual(worker.watchdog_check(), 0)
+        finally:
+            os.environ.clear()
+            os.environ.update(env)
+
+    def test_expired_login_is_not_a_photo_error(self):
+        # 2026-11-12 の実例：終了コード 0 でも 1 でも、結果の JSON に認証エラーが入る
+        out = {"type": "result", "subtype": "success", "is_error": True,
+               "result": "Failed to authenticate: OAuth session expired and could not be refreshed"}
+        self.set_claude_output(out)
+        with self.assertRaises(worker.NotLoggedIn):
+            worker.call_claude("x", worker.OUTPUT_SCHEMA, self.tmp)
+        self.seed_job()
+        with self.assertRaises(worker.NotLoggedIn):
+            worker.process(self.sb, self.sb.claim_next())
+        self.assertEqual((self.job()["status"], self.job()["attempts"]), ("queued", 0))   # 写真は待ちに戻る
+        self.assertFalse(worker.is_auth_error("Prompt is too long"))
+
+    def test_heartbeat_reports_when_the_worker_started(self):
+        self.create_inbox()
+        self.assertTrue(self.sb.heartbeat("idle", force=True))
+        hb = json.loads(self.read("worker/heartbeat.json", "karte-inbox"))
+        self.assertEqual(hb["started_at"], self.sb.started_at)
+
+    @unittest.skipIf(os.name == "nt", "固まる claude の再現に /bin/sh を使う")
     def test_a_hung_claude_is_killed_with_its_children(self):
         hang = os.path.join(self.tmp, "hang")
         with open(hang, "w") as f:

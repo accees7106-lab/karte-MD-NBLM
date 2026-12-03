@@ -12,6 +12,7 @@ process.env.KARTE_RETRY_MS = '0';
 const jobs = require('../api/jobs.js');
 const feedback = require('../api/feedback.js');
 const records = require('../api/records.js');
+const workerApi = require('../api/worker.js');
 
 let fake;
 const ID = '11111111-1111-1111-1111-111111111111';
@@ -91,7 +92,20 @@ test('GET は画面に出す状態のジョブだけを返す（context は返�
 });
 
 test('GET: inbox ブランチがまだ無ければ空', async () => {
-  assert.deepEqual((await call(jobs)).json, { jobs: [], worker: null });
+  assert.deepEqual((await call(jobs)).json, { jobs: [], worker: null, restart: null });
+});
+
+test('POST /api/worker は再開の依頼を inbox に置き、GET で見える。main には触らない', async () => {
+  assert.equal((await call(workerApi, { method: 'POST', token: 'nope' })).status, 401);
+  assert.equal((await call(workerApi)).status, 405);
+  const r = await call(workerApi, { method: 'POST' });
+  assert.equal(r.status, 200);
+  assert.ok(Date.parse(r.json.requested_at));
+  assert.equal(file('worker/restart.json', 'karte-inbox').requested_at, r.json.requested_at);
+  assert.deepEqual((await call(jobs)).json.restart, { requested_at: r.json.requested_at });
+  assert.equal((await call(workerApi, { method: 'POST' })).status, 200);   // 2回押しても上書きされるだけ
+  assert.equal(tree('karte-inbox').filter(p => p.startsWith('worker/')).length, 1);
+  assert.deepEqual(tree('main'), []);
 });
 
 test('GET はノートPC の状態（worker/heartbeat.json）も返す', async () => {

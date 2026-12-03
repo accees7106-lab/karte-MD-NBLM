@@ -21,6 +21,7 @@ const VISIBLE = ['queued', 'processing', 'done', 'error'];
 const PUBLIC_FIELDS = ['id', 'status', 'filename', 'taken_at', 'created_at', 'started_at', 'processed_at', 'attempts', 'result', 'error'];
 
 const HEARTBEAT_PATH = 'worker/heartbeat.json';   // ノートPC の ocr-worker が書く「今の状態」
+const RESTART_PATH = 'worker/restart.json';       // カルテの画面からの「ワーカーを再開して」。ノートPC の watchdog が受け取って消す
 const jobPath = id => `${JOBS_DIR}/${id}.json`;
 const now = () => new Date().toISOString();
 
@@ -63,6 +64,23 @@ async function workerStatus() {
   const f = await gh.getFile(inbox, HEARTBEAT_PATH);
   if (!f || !f.buf) return null;
   try { return JSON.parse(f.buf.toString('utf8')); } catch { return null; }
+}
+
+// まだノートPC が受け取っていない再開の依頼（無ければ null）
+async function restartRequest() {
+  const { inbox } = gh.conf();
+  const f = await gh.getFile(inbox, RESTART_PATH);
+  if (!f || !f.buf) return null;
+  try { return JSON.parse(f.buf.toString('utf8')); } catch { return { requested_at: null }; }
+}
+
+// 再開の依頼を置く。ノートPC の watchdog（5分ごと）が見つけたら、ワーカーだけを再起動して依頼を消す
+async function requestRestart() {
+  const { inbox } = gh.conf();
+  await gh.ensureInbox();
+  const req = { requested_at: now() };
+  await gh.upsertFile(inbox, RESTART_PATH, Buffer.from(JSON.stringify(req, null, 2) + '\n'), 'karte-inbox: worker restart requested');
+  return req;
 }
 
 function parseImage(dataUrl) {
@@ -198,4 +216,4 @@ async function saveRecord(body) {
   return { path };
 }
 
-module.exports = { safeName, workerStatus, listJobs, createJob, updateJob, removeJob, addFeedback, getMemory, saveRecord };
+module.exports = { safeName, workerStatus, restartRequest, requestRestart, listJobs, createJob, updateJob, removeJob, addFeedback, getMemory, saveRecord };

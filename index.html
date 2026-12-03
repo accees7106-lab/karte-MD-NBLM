@@ -1251,7 +1251,7 @@ function toast(msg){
 const CFG_KEY='karte_ocr_cfg';
 let cfg={ token:'', api:'' };
 let ocrJobs=[];
-let ocrWorker=null, ocrSynced=false;
+let ocrWorker=null, ocrRestart=null, ocrSynced=false;   // ocrRestart：ノートPC がまだ受け取っていない再開の依頼
 let AUTO_SYNC_MS=15000, autoTimer=null;   // 読み取り待ち・読み取り中の写真があるあいだ、自動で状態を取りに行く
 
 function loadCfg(){
@@ -1345,7 +1345,7 @@ async function syncJobs(manual){
   try{ data=await api('GET',''); }
   catch(e){ if(manual) toast('⚠ '+e.message); renderJobs(e.message); return; }
   ocrJobs=data.jobs||[];
-  ocrWorker=data.worker||null; ocrSynced=true;
+  ocrWorker=data.worker||null; ocrRestart=data.restart||null; ocrSynced=true;
   let added=0;
   for(const j of ocrJobs.filter(j=>j.status==='done')){
     if(!store.importedJobs.includes(j.id)){
@@ -1389,16 +1389,37 @@ function elapsed(iso){ return ago(iso).replace(/前$/,''); }
 function workerLine(){
   if(!ocrSynced) return '';
   const w=ocrWorker;
-  if(!w) return '<span class="warn">ノートPC：まだ状態の報告がありません</span><div class="rm">ノートPC のワーカーが古い版か、まだ一度も動いていません</div>';
+  const restartBtn=(cls,label)=>` <button class="btn ${cls} bsm" onclick="restartWorker()">${label}</button>`;
+  if(ocrRestart){
+    // 依頼はノートPC の見張り（5分ごと）が受け取るまで残る
+    const waitMin=(Date.now()-Date.parse(ocrRestart.requested_at))/60000;
+    let html=`<span class="warn">ノートPC：再開を依頼しました（${ago(ocrRestart.requested_at)||'時刻不明'}）</span>
+      <div class="rm">ノートPC が5分以内に受け取って、ワーカーを再起動します</div>`;
+    if(!(waitMin<12)) html+=`<div class="rm err">まだ受け取られていません。ノートPC の電源・ログイン・ネット接続と、見張りのタスク（KarteOcrWatchdog）が登録されているかを確認してください。写真は消えずに待っています</div>`;
+    return html;
+  }
+  if(!w) return '<span class="warn">ノートPC：まだ状態の報告がありません</span><div class="rm">ノートPC のワーカーが古い版か、まだ一度も動いていません</div>'+restartBtn('bp','🔄 ワーカーを再開');
   const ageMin=(Date.now()-Date.parse(w.updated_at))/60000;
   const limit=((w.interval_sec||300)/60)*2+2;
-  if(!(ageMin<limit)) return `<span class="err">ノートPC：応答なし（最終確認 ${ago(w.updated_at)}）</span>
-    <div class="rm">ノートPC の電源・ログイン・ネット接続を確認してください。写真は消えずに待っています</div>`;
-  const label={ idle:'待機中（写真が届けば、すぐ読み取ります）', learning:'学習中（終わり次第、読み取りに戻ります）', stopped:'停止中' }[w.state]||w.state;
-  let html=`<span class="${w.state==='stopped'?'err':'ok'}">ノートPC：${label}</span>（最終確認 ${ago(w.updated_at)}）`;
+  if(!(ageMin<limit)) return `<span class="err">ノートPC：応答なし（最終確認 ${ago(w.updated_at)}）</span>${restartBtn('bp','🔄 ワーカーを再開')}
+    <div class="rm">ボタンで再開を依頼できます。電源が切れている・スリープ中・ネットにつながっていないときは、つながるまで待ちます。写真は消えずに待っています</div>`;
+  const label={ idle:'待機中（写真が届けば、すぐ読み取ります）', learning:'学習中（終わり次第、読み取りに戻ります）', stopped:'停止中',
+    login_required:'Claude のログイン切れ（写真は待たせています。ノートPC でログインし直すと5分以内に再開します）' }[w.state]||w.state;
+  let html=`<span class="${w.state==='stopped'||w.state==='login_required'?'err':'ok'}">ノートPC：${label}</span>（最終確認 ${ago(w.updated_at)}${
+    w.started_at && Date.now()-Date.parse(w.started_at)<15*60000 ? `・${ago(w.started_at)}に起動` : ''}）`;
+  html+=restartBtn(w.state==='stopped'?'bp':'bo', w.state==='stopped'?'🔄 ワーカーを再開':'再開');
   if(w.last_error && Date.now()-Date.parse(w.last_error_at)<6*3600*1000)
     html+=`<div class="rm warn">直近のエラー（${ago(w.last_error_at)}）：${eh(w.last_error)}</div>`;
   return html;
+}
+
+async function restartWorker(){
+  if(!confirm('ノートPC のワーカーを再開しますか？\n\nノートPC が5分以内に受け取って、ワーカーだけを再起動します。\n読み取り中の写真があれば、15分後に自動で読み直します。')) return;
+  try{
+    ocrRestart=await apiAt('worker','POST');
+    toast('再開を依頼しました');
+  }catch(e){ toast('⚠ '+e.message); }
+  renderJobs();
 }
 
 function renderJobs(errMsg){
@@ -1430,7 +1451,7 @@ function renderJobs(errMsg){
 function startAutoSync(){
   if(autoTimer) clearInterval(autoTimer);
   autoTimer=setInterval(()=>{
-    const busy=ocrJobs.some(j=>j.status==='queued'||j.status==='processing');
+    const busy=ocrRestart || ocrJobs.some(j=>j.status==='queued'||j.status==='processing');
     if(busy && cfg.token && document.visibilityState!=='hidden') syncJobs(false);
     else renderJobs();   // 「○分前」の表示を進める
   }, AUTO_SYNC_MS);
