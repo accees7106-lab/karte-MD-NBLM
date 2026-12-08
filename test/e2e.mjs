@@ -163,7 +163,7 @@ async function step(name, fn) {
     assert.equal(await page.inputValue('#sessionBlocks .sbl input'), '体調');
     const bar = await page.textContent('#draftBar');
     assert.match(bar, /RDL 2行目の重量がにじんでいる/);
-    assert.match(bar, /新しい種目（保存時に登録）：バードドッグ、プランク、ワイドスクワット/); // 学習した対応表で「ワイドSQ」を直している
+    assert.match(bar, /新しい種目（保存時に登録）：バードドッグ、ワイドスクワット/); // 学習した対応表で「ワイドSQ」を直している（プランクは既定値つきで登録済み）
   });
 
   await step('マウスのドラッグで RDL を先頭へ移動できる', async () => {
@@ -279,7 +279,8 @@ async function step(name, fn) {
         notes: null, uncertain: ['ヒップスラストの重量が 60 か 80 か判別しにくい'] } }]);
     await openLast();
     const li = note('「玉屋」は未登録の顧客です');
-    await li.locator('input').fill('玉谷');
+    await li.locator('input[type=text]').fill('玉谷');
+    await li.locator('input[type=checkbox]').check();   // 顧客名は既定でこの日だけ。トレーナーが「次回からも」を選んだときだけ覚える
     await li.locator('button').click();
     assert.equal(await page.inputValue('#clientName'), '玉谷');
     assert.match(await note('顧客名').textContent(), /次回から「玉屋」は「玉谷」と読みます/);

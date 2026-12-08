@@ -1388,7 +1388,8 @@ def check_env():
     if not os.environ.get("GITHUB_TOKEN"):
         sys.exit("GITHUB_TOKEN が .env にありません（.env.example を参照）")
     if not os.environ.get("KARTE_ID_SECRET"):
-        sys.exit("KARTE_ID_SECRET が .env にありません。Vault の顧客名は匿名IDなので、この鍵が無いと名前に戻せません（スマホの設定と同じ値）")
+        # 単体で使うとき（匿名ID化の前）は顧客名のまま動く。入れるならスマホの設定と同じ値にし、migrate_vault.py で移し替える
+        log("KARTE_ID_SECRET が無いので、顧客名は匿名IDにせずそのまま扱います")
     sb = make_store()
     if sb.inbox == sb.vault:
         sys.exit("INBOX_BRANCH が Vault のブランチと同じです。使い捨てブランチ（例: karte-inbox）を指定してください。")
@@ -1417,8 +1418,8 @@ def self_check():
          "claude が見つかりません。Claude Code をインストールしてください（見つかる場所に PATH を通す）")
 
     secret = os.environ.get("KARTE_ID_SECRET")
-    line(bool(secret), "KARTE_ID_SECRET（顧客の匿名IDの鍵）があります" if secret else
-         "KARTE_ID_SECRET が .env にありません。スマホの「設定・データ移行」に入れた鍵と同じ値を入れてください")
+    line(True, "KARTE_ID_SECRET（顧客の匿名IDの鍵）があります。スマホの設定にも同じ値が入っていること" if secret else
+         "KARTE_ID_SECRET は未設定：顧客名は匿名IDにせずそのまま扱います（スマホの「匿名IDの鍵」も空欄にしておく）")
     n_known = len(known_clients())
     line(True, f"このPCが知っている顧客 {n_known} 人（写真が届くたびに更新）" if n_known else
          "このPCが知っている顧客はまだいません（最初の写真が届くと覚えます）")

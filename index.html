@@ -289,9 +289,9 @@
       <input type="text" id="cfgApi" placeholder="例: https://xxxx.vercel.app（同じサイトなら空欄）" autocomplete="off">
     </div>
     <div class="fg">
-      <label>匿名IDの鍵（必須）</label>
+      <label>匿名IDの鍵（任意）</label>
       <input type="password" id="cfgIdSecret" placeholder="ノートPC の .env の KARTE_ID_SECRET と同じ値" autocomplete="off">
-      <p class="hint">Vault には顧客の実名を置かず、この鍵から決まる ID（K-XXXXXX）で保存します。鍵を変えると ID が全部変わるので、決めたら変えないでください。</p>
+      <p class="hint">空欄なら顧客名のまま Vault に保存します。入れると実名を置かず、この鍵から決まる ID（K-XXXXXX）で保存します（ノートPC の .env にも同じ値を入れ、既存のカルテを移し替えてから使う）。鍵を変えると ID が全部変わるので、決めたら変えないでください。</p>
     </div>
     <button class="btn bo bsm" onclick="saveCfg()">設定を保存</button>
     <div class="fg">
@@ -1376,8 +1376,10 @@ function b32(bytes){
 }
 function nameKey(s){ return String(s==null?'':s).normalize('NFKC').replace(/\s+/g,''); }
 let anonCache=null;
+// 鍵が無いとき（単体で使う・匿名ID化の前）は名前をそのまま送る。鍵を入れると、その後に送るものから ID になる。
+const NO_ANON={ anon:x=>x, deanon:x=>x, enabled:false };
 async function getAnon(){
-  if(!cfg.idSecret) return null;
+  if(!cfg.idSecret) return NO_ANON;
   const names=[...new Set(Object.keys(store.clients).map(nameKey).filter(n=>n && !/^[KS]-[A-Z2-7]{5,6}$/.test(n)))].sort();
   const sig=cfg.idSecret+'\n'+names.join('\n');
   if(anonCache && anonCache.sig===sig) return anonCache;
@@ -2038,7 +2040,6 @@ let flushing=false;
 async function flushFeedback(){
   if(flushing || !store.pendingFeedback.length || !cfg.token) return;
   const an=await getAnon();
-  if(!an) return;   // 匿名IDの鍵が無いあいだは送らない（実名を Vault に入れない）
   flushing=true;
   try{
     while(store.pendingFeedback.length){
@@ -2063,7 +2064,6 @@ let flushingRec=false;
 async function flushRecords(){
   if(flushingRec || !store.pendingRecords.length || !cfg.token) return 0;
   const an=await getAnon();
-  if(!an){ renderVault('匿名IDの鍵が未設定のため送っていません（設定・データ移行で入れてください）'); return 0; }
   flushingRec=true; let sent=0;
   try{
     while(store.pendingRecords.length){
@@ -2092,7 +2092,7 @@ function renderVault(errMsg){
   const el=document.getElementById('vaultView'); if(!el) return;
   const n=store.pendingRecords.length;
   el.innerHTML=(n?`未送信のカルテ <b>${n}件</b>`:'未送信のカルテはありません')+(errMsg?`　<span class="err">⚠ ${eh(errMsg)}</span>`:'')
-    +(cfg.idSecret?'':'　<span class="err">⚠ 設定で「匿名IDの鍵」を入れるまで、Vault へは送りません</span>');
+    ;
 }
 
 async function loadMemory(){
