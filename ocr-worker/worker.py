@@ -1278,6 +1278,20 @@ def fmt_memory_for_learning(m):
     return "\n".join(out)
 
 
+def registered_clients(sb, an):
+    """学習の確認に使う登録名。このPCが覚えた一覧に、Vault のカルテフォルダ名（ID なら名前に戻す）を足す。
+    写真がまだ届いていない（一覧が空の）ときでも、登録名→別人などの確認が効くようにする。「〜さん」のフォルダは登録名ではないので除く。"""
+    names = set(an.names or known_clients())
+    try:
+        for d in sb.list_dir(sb.vault, "Karte/カルテ"):
+            n = an.deanon(d.get("name") or "") if isinstance(d, dict) and d.get("type") == "dir" else ""
+            if n and not n.endswith("さん") and not TOKEN_RE.fullmatch(name_key(n)):
+                names.add(n)
+    except (urllib.error.URLError, RuntimeError) as e:
+        log(f"カルテのフォルダ一覧を読めませんでした（このPCの顧客一覧だけで確認します）：{e}")
+    return sorted(names)
+
+
 def consolidate(sb):
     """まだ学習に回っていない訂正を写真と見比べ、読み癖ノートの新しい版を作る。
     Vault の読み癖と訂正ログは ID のまま。ここで名前に戻して学習し、保存する前に ID に戻す。"""
@@ -1288,7 +1302,7 @@ def consolidate(sb):
     an = anonymizer()
     old = an.deanon(to_v2(stored))
     pending_real = an.deanon(pending)
-    registered = an.names or known_clients()
+    registered = registered_clients(sb, an)
     jobs = {j["id"]: j for j in sb.list_jobs()}
     workdir = tempfile.mkdtemp(prefix="karte-learn-")
     try:

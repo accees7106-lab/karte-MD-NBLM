@@ -423,6 +423,25 @@ class VaultTest(VaultTestCase):
         self.assertEqual(json.loads(self.read("Karte/読み癖/memory.json"))["version"], 1)
         self.assertIsNotNone(self.job())                               # 訂正と写真は残る
 
+    def test_registered_names_come_from_vault_folders_too(self):
+        """写真がまだ届かず、このPCが顧客一覧を知らなくても、Vault のカルテフォルダ名で取り違えを取り除ける。"""
+        for n in ("山田太郎", "佐藤一", "富田さん"):
+            self.seed_main(f"Karte/カルテ/{n}/20261001_{n}.md", b"x")
+        names = worker.registered_clients(self.sb, worker.anonymizer())
+        self.assertIn("山田太郎", names)
+        self.assertIn("佐藤一", names)
+        self.assertNotIn("富田さん", names)                              # 「〜さん」のフォルダは登録名ではない
+        name = f"{ts(datetime.now(timezone.utc) - timedelta(hours=1))}_{JOB_ID}_0.json"
+        self.seed_job(status="feedback")
+        self.seed_main(f"Karte/訂正ログ/{name[:4]}-{name[4:6]}/{name}", {"job_id": JOB_ID, "diffs": [{"field": "date", "ai": "a", "final": "b"}]})
+        self.seed_main("Karte/読み癖/memory.json", {"version": 1, "rules": ["既存の規則A"], "last_feedback": "", "aliases": [
+            {"written": "山田太郎", "correct": "佐藤一", "kind": "client"}]})   # 古い版に残っていた取り違え
+        self.set_claude_output({"type": "result", "is_error": False, "structured_output": {
+            "clients": {"aliases": [{"written": "山田太郎", "correct": "佐藤一"}], "rules": []},
+            "exercises": {"aliases": [], "rules": []}, "general": {"words": [], "rules": ["既存の規則A"]}}})
+        self.assertTrue(worker.consolidate(self.sb))
+        self.assertEqual(json.loads(self.read("Karte/読み癖/memory.json"))["clients"]["aliases"], [])
+
     def test_learning_rejects_forgetting(self):
         name = f"{ts(datetime.now(timezone.utc) - timedelta(hours=1))}_{JOB_ID}_0.json"
         self.seed_job(status="feedback")
