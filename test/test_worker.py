@@ -282,6 +282,19 @@ class AnonTest(unittest.TestCase):
         self.assertEqual([a["written"] for a in out["general"]["words"]], ["下たい"])
         self.assertEqual(len(dropped), 3)
 
+    def test_lint_matches_check_memory(self):
+        m = {"format": 2, "clients": {"rules": [], "aliases": [
+            {"written": "山田太郎", "correct": "佐藤一"},     # 登録名→別人
+            {"written": "佐藤一", "correct": "山田花子"},     # 連鎖（山田太郎→佐藤一→山田花子）
+            {"written": "山田さん", "correct": "佐藤一"},     # 実在する姓を別人へ
+            {"written": "山田(花)さん", "correct": "山田花子"}]},
+             "exercises": {"aliases": [], "rules": []},
+             "general": {"words": [{"written": "このまま", "correct": "まあまあ"}], "rules": []}}
+        kinds = {i.split("]")[0] + "]" for i in worker.lint_memory(m, self.NAMES)}
+        self.assertEqual(kinds, {"[登録名→別人]", "[連鎖]", "[実在する姓を別人へ]", "[一般語の疑い]"})
+        clean = dict(m, clients={"rules": [], "aliases": [m["clients"]["aliases"][3]]}, general={"words": [], "rules": []})
+        self.assertEqual(worker.lint_memory(clean, self.NAMES), [])
+
     def test_v1_memory_is_split_into_three(self):
         m = worker.to_v2({"version": 3, "rules": ["client_name は登録名にする", "RDL の重量は kg", "日付は枠の右上"],
                           "aliases": [{"written": "SQ", "correct": "スクワット", "kind": "exercise"},
@@ -391,6 +404,24 @@ class VaultTest(VaultTestCase):
         p = self.prompts()[-1]
         self.assertIn("【トレーナーの指定】種目名「ワイドSQ」と書かれていたら「ワイドスクワット」と読む", p)
         self.assertIn("【トレーナーの指摘】読み取り：重量が判別しにくい → 80kg が正しい", p)
+
+    def test_learning_is_held_when_the_new_version_has_problems(self):
+        """check_memory.py 相当の確認で新しい問題が出たら、版を上げずに止めて知らせる。前の版からある問題では止めない。"""
+        name = f"{ts(datetime.now(timezone.utc) - timedelta(hours=1))}_{JOB_ID}_0.json"
+        self.seed_job(status="feedback")
+        self.seed_main(f"Karte/訂正ログ/{name[:4]}-{name[4:6]}/{name}", {"job_id": JOB_ID, "diffs": [{"field": "condition", "ai": "このまま", "final": "まあまあ"}]})
+        self.seed_main("Karte/読み癖/memory.json", {"version": 1, "rules": ["既存の規則A"], "last_feedback": "",
+                                                   "aliases": [{"written": "下たい", "correct": "下腿", "kind": "other"}]})
+        self.set_claude_output({"type": "result", "is_error": False, "structured_output": {
+            "clients": {"aliases": [], "rules": []}, "exercises": {"aliases": [], "rules": []},
+            "general": {"words": [{"written": "下たい", "correct": "下腿"}, {"written": "このまま", "correct": "まあまあ"}],
+                        "rules": ["既存の規則A"]}}})
+        with self.assertRaises(worker.LearningBlocked) as cm:
+            worker.consolidate(self.sb)
+        self.assertIn("このまま", str(cm.exception))
+        self.assertNotIn("下たい", str(cm.exception))                 # 前の版から持ち越した疑いでは止めない
+        self.assertEqual(json.loads(self.read("Karte/読み癖/memory.json"))["version"], 1)
+        self.assertIsNotNone(self.job())                               # 訂正と写真は残る
 
     def test_learning_rejects_forgetting(self):
         name = f"{ts(datetime.now(timezone.utc) - timedelta(hours=1))}_{JOB_ID}_0.json"

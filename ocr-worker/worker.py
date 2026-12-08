@@ -1228,6 +1228,43 @@ def validate_memory(m, registered):
     return m, dropped
 
 
+class LearningBlocked(ValueError):
+    """新しい版に整合性の問題があるため、版を上げずに止めた（訂正は残るので、直してから学習し直す）。"""
+
+
+def lint_memory(m, registered):
+    """Vault の Tools/karte-lint/check_memory.py と同じ観点の検査。問題の一覧（文字列）を返す。m は実名に戻した状態で渡す。
+    validate_memory で取り除いた後に残るものを見る最後の確認。"""
+    m = to_v2(m)
+    names = {name_key(n) for n in registered if n and not str(n).endswith("さん")}
+    clients = m["clients"]["aliases"]
+    to = {}
+    for a in clients:
+        to.setdefault(_alias_key(a["written"]), set()).add(name_key(a["correct"]))
+    issues = []
+    for w, cs in to.items():
+        if len(cs) > 1:
+            issues.append(f"[重複] 顧客「{w}」の正解が複数")
+        for c in cs:
+            if w in names and w != c:
+                issues.append(f"[登録名→別人] 顧客「{w}」→「{c}」")
+            if c in to and c not in to[c] and c != w:
+                issues.append(f"[連鎖] 顧客「{w}」→「{c}」→…")
+            ws = w.replace("さん", "").split("(")[0]
+            if ws[:2] != c[:2] and any(n[:2] == ws[:2] and n != c for n in names if len(n) >= 3):
+                issues.append(f"[実在する姓を別人へ] 顧客「{w}」→「{c}」")
+            if names and c not in names:
+                issues.append(f"[未登録名] 顧客「{w}」の正解「{c}」が登録名でない")
+    for a in m["general"]["words"]:
+        w, c = a["written"], a["correct"]
+        hira = sum("ぁ" <= ch <= "ゟ" for ch in w)
+        if hira >= len(w) * 0.6 and len(w) >= 3:
+            issues.append(f"[一般語の疑い] 「{w}」→「{c}」")
+        if len(c) >= 12:
+            issues.append(f"[一回限りの疑い] 「{w}」→「{c}」")
+    return list(dict.fromkeys(issues))
+
+
 def fmt_memory_for_learning(m):
     m = to_v2(m)
     out = []
@@ -1292,6 +1329,15 @@ def consolidate(sb):
         merged, dropped = validate_memory(merged, registered)
         for d in dropped:
             log(f"学習の確認で取り除きました：{d}")
+        # check_memory.py 相当の最終確認。前の版に無かった問題が残っていれば、版を上げずに止めて知らせる
+        # （前の版から持ち越した問題では止めない。止めると学習が永久に進まなくなるため）
+        before = set(lint_memory(old, registered))
+        new_issues = [i for i in lint_memory(merged, registered) if i not in before]
+        if new_issues:
+            for i in new_issues:
+                log(f"学習の確認で問題：{i}")
+            raise LearningBlocked(f"読み癖の新しい版に問題が {len(new_issues)} 件あるため、版を上げませんでした（"
+                                  + "、".join(an.anon(new_issues)[:3]) + (" ほか" if len(new_issues) > 3 else "") + "）")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     version = (stored.get("version") or 0) + 1
@@ -1487,8 +1533,9 @@ def main():
                     except NotLoggedIn:
                         raise
                     except (ValueError, RuntimeError, json.JSONDecodeError) as e:
-                        log(f"学習に失敗しました（訂正は残っているので30分後にやり直します）：{e}")
-                        sb.heartbeat("idle", error=f"学習に失敗：{e}")
+                        what = "学習を保留" if isinstance(e, LearningBlocked) else "学習に失敗"
+                        log(f"{what}しました（訂正は残っているので30分後にやり直します）：{e}")
+                        sb.heartbeat("idle", error=f"{what}：{e}")
                         learn_retry_at = time.time() + 1800
                         break
                     finally:
